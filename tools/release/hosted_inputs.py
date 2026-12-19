@@ -17,17 +17,52 @@ from cache import digest, fingerprint
 
 HFS_KIT = r'userland/hfs-kit(?:-[1-9][0-9]*)?\.bin'
 FIXED = {'inputs/x1slte', 'inputs/tools', 'inputs/toolchain.json', 'userland/hfs-kit.bin', 'jb'}
+OPTIONAL_FIXED = {'inputs/x1s/boot-dtb.img'}
 REQUIRED = FIXED - {'jb'} | {'fw-fingerprint', 'fw-wifi', 'fw-haptic', 'fw-sound', 'fw-sensors'}
+X1S_REQUIRED = {'inputs/x1s/boot-dtb.img', 'inputs/tools', 'inputs/toolchain.json', 'userland/hfs-kit.bin',
+                'fw-wifi', 'fw-sound', 'fw-haptic', 'fw-sensors', 'fw-fingerprint'}
+X1S_FIRMWARE_FILES = {
+    'fw-wifi': ('bcm4375-sta.bin', 'bcm4375-clm.blob', 'bcm4375-nvram-murata.txt',
+                'bcm4375B1-murata.hcd'),
+    'fw-sound': ('vts.bin', 'abox_tplg.bin', 'calliope_sram.bin', 'calliope_dram.bin',
+                 'calliope_sram_2.bin', 'calliope_dram_2.bin'),
+    'fw-haptic': ('cs40l25a.wmfw', 'cs40l20.bin'),
+    'fw-fingerprint': ('00000000-0000-0000-0000-46494e474502',),
+    'fw-sensors': ('bcm_sensorhub_a1.bin',),
+}
+
 MANIFEST = 'hosted-inputs.json'
 
 
 def allowed(name):
-    return name in FIXED or re.fullmatch(r'fw-[a-z0-9-]+', name) or re.fullmatch(HFS_KIT, name)
+    return name in FIXED | OPTIONAL_FIXED or re.fullmatch(r'fw-[a-z0-9-]+', name) or re.fullmatch(HFS_KIT, name)
 
 
-def verify(root, records):
-    if not REQUIRED <= records.keys() or any(not allowed(n) for n in records):
+def required_for(device):
+    if device == 'x1s':
+        return X1S_REQUIRED
+    if device in ('x1slte', 'y2s', 'z3s'):
+        return REQUIRED
+    raise ValueError(f'unsupported hosted build target: {device}')
+
+
+def missing_x1s_firmware(root):
+    missing = []
+    for directory, names in X1S_FIRMWARE_FILES.items():
+        for name in names:
+            path = root / directory / name
+            if path.is_symlink() or not path.is_file() or not path.stat().st_size:
+                missing.append(f'{directory}/{name}')
+    return missing
+
+
+def verify(root, records, device='x1slte'):
+    if not required_for(device) <= records.keys() or any(not allowed(n) for n in records):
         raise ValueError('missing required inputs or unexpected input paths')
+    if device == 'x1s':
+        missing = missing_x1s_firmware(root)
+        if missing:
+            raise ValueError('x1s firmware bundle is incomplete: ' + ', '.join(missing))
     if (root / 'fw-wifi/network').exists():
         raise ValueError('personal Wi-Fi configuration must not be uploaded')
     for name, expected in records.items():
@@ -35,10 +70,10 @@ def verify(root, records):
             raise ValueError('reviewed input hash mismatch: ' + name)
 
 
-def pack(root, output):
+def pack(root, output, device='x1slte'):
     lock = json.loads((root / 'inputs/private-inputs.lock.json').read_text())
     records = {n: v for n, v in lock['inputs'].items() if allowed(n)}
-    verify(root, records)
+    verify(root, records, device)
     if output.exists():
         raise ValueError('archive already exists; choose a new path')
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -56,7 +91,7 @@ def pack(root, output):
                     # Store each regular file itself; no archive hard-link dependencies.
                     archive.inodes.clear()
                     archive.add(path, arcname=path.relative_to(root).as_posix(), recursive=False)
-        verify(root, records)  # refuse inputs changed while reading
+        verify(root, records, device)  # refuse inputs changed while reading
         pending.replace(output)
         Path(str(output) + '.sha256').write_text(f'{digest(output)}  {output.name}\n')
     finally:
@@ -64,14 +99,14 @@ def pack(root, output):
     print('Reviewed board/bootstrap archive: ' + str(output))
 
 
-def unpack(archive_path, root, sha256):
+def unpack(archive_path, root, sha256, device='x1slte'):
     root = root.resolve()
     if not re.fullmatch('[0-9a-f]{64}', sha256) or digest(archive_path) != sha256:
         raise ValueError('archive SHA-256 mismatch')
     with tarfile.open(archive_path, 'r:gz') as archive:
         manifest = json.load(archive.extractfile(MANIFEST))
         records = manifest['inputs']
-        if manifest.get('schema') != 1 or not REQUIRED <= records.keys() or any(not allowed(n) for n in records):
+        if manifest.get('schema') != 1 or not required_for(device) <= records.keys() or any(not allowed(n) for n in records):
             raise ValueError('invalid hosted input manifest')
         members, seen, links = [], set(), set()
         for member in archive.getmembers():
@@ -115,7 +150,7 @@ def unpack(archive_path, root, sha256):
             if not member.issym():
                 # Runtime file modes are part of the reviewed fingerprint.
                 os.chmod(dest, stat.S_IMODE(member.mode))
-        verify(root, records)
+        verify(root, records, device)
     print('Hosted board/bootstrap inputs verified; Apple inputs will be fetched by the build')
 
 
@@ -125,15 +160,17 @@ if __name__ == '__main__':
     q = sub.add_parser('pack')
     q.add_argument('--root', type=Path, required=True)
     q.add_argument('--output', type=Path, required=True)
+    q.add_argument('--device', choices=['x1slte', 'x1s', 'y2s', 'z3s'], default='x1slte')
     q = sub.add_parser('unpack')
     q.add_argument('--archive', type=Path, required=True)
     q.add_argument('--root', type=Path, required=True)
     q.add_argument('--sha256', required=True)
+    q.add_argument('--device', choices=['x1slte', 'x1s', 'y2s', 'z3s'], default='x1slte')
     a = p.parse_args()
     try:
         if a.action == 'pack':
-            pack(a.root.resolve(), a.output.resolve())
+            pack(a.root.resolve(), a.output.resolve(), a.device)
         else:
-            unpack(a.archive, a.root.resolve(), a.sha256)
+            unpack(a.archive, a.root.resolve(), a.sha256, a.device)
     except (ValueError, OSError, KeyError, tarfile.TarError) as exc:
         p.exit(1, f'hosted-inputs: {exc}\n')
