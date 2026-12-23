@@ -8,12 +8,12 @@ import shutil
 import subprocess
 import tarfile
 from cache import digest
-from manage import ROOT, doctor
+from manage import ROOT, Y2S_FAMILY, doctor
 from extraction import verify as verify_extraction
 
-BOARD_INPUTS = ('inputs/x1slte/Mu-x1slte.img', 'inputs/x1slte/boot-dtb.img',
-                'inputs/tools/avbtool.py', 'inputs/tools/testkey_rsa4096.pem',
-                'inputs/toolchain.json', 'userland/hfs-kit.bin')
+COMMON_BOARD_INPUTS = ('inputs/tools/avbtool.py', 'inputs/tools/testkey_rsa4096.pem',
+                       'inputs/toolchain.json', 'userland/hfs-kit.bin')
+X1SLTE_BOARD_INPUTS = ('inputs/x1slte/Mu-x1slte.img', 'inputs/x1slte/boot-dtb.img')
 
 def preflight(output, device='x1slte'):
     from private_inputs import Y2S_BOARD_INPUTS
@@ -24,7 +24,8 @@ def preflight(output, device='x1slte'):
         if shutil.which(tool) is None:
             errors.append('missing tool: ' + tool)
     from manage import Y2S_FAMILY
-    for name in BOARD_INPUTS + (Y2S_BOARD_INPUTS if device in Y2S_FAMILY else ()):
+    target_inputs = Y2S_BOARD_INPUTS if device in Y2S_FAMILY else X1SLTE_BOARD_INPUTS
+    for name in COMMON_BOARD_INPUTS + target_inputs:
         p = ROOT / name
         if p.is_symlink() or not p.is_file():
             errors.append('provision reviewed board/tool input: ' + name)

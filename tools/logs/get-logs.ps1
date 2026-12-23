@@ -21,18 +21,31 @@ try {
     }
     if (-not $found) {
         Write-Host "Phone not found. Check the menu shows Log access, try another cable/port."
-        Write-Host "If Windows shows an unknown device, install Google's USB driver (Android SDK) and retry."
+        Write-Host "For xnuloader (18D1:D00D), use Android Bootloader Interface from Microsoft Update Catalog."
         return
     }
     $out = "$work\jesvi-logs"; New-Item -ItemType Directory -Path $out | Out-Null
     function Grab($name, [string[]]$cmd) {
-        & $fb @cmd 2>&1 | Out-Null
+        if ($cmd.Count) {
+            & $fb @cmd 2>&1 | Out-Null
+            if ($LASTEXITCODE -ne 0) { Write-Host "   (no $name)"; return }
+        }
         & $fb get_staged "$out\$name.bin" 2>&1 | Out-Null
-        if (Test-Path "$out\$name.bin") { Write-Host "   got $name" }
+        if ($LASTEXITCODE -eq 0 -and (Test-Path "$out\$name.bin")) {
+            Write-Host "   got $name"
         } else { Write-Host "   (no $name)" }
     }
     Write-Host "`n==> Reading logs"
-    Grab 'last-run' @('oem', 'lastlog')
+    # After returning from iOS the complete kernel log is already staged.
+    # Asking for the loader log overwrites it, and flash readback may fail.
+    if ((& $fb devices 2>$null) -match '^xnuloader\s+fastboot') {
+        Grab 'last-run' @()
+        $staged = "$out\last-run.bin"
+        if ((Test-Path $staged) -and -not (Select-String -LiteralPath $staged -SimpleMatch '== KERNEL LOG ==' -Quiet)) {
+            Remove-Item -LiteralPath $staged
+        }
+    }
+    if (-not (Test-Path "$out\last-run.bin")) { Grab 'last-run' @('oem', 'lastlog') }
     Grab 'loader' @('oem', 'log')
     & $fb oem memmap 2>&1 | Out-Null
     Grab 'memory-map' @('oem', 'log')

@@ -1,0 +1,2 @@
+# Prepare the staged rootless prefix and register its apps after each boot; no network or CPU tests.
+/var/jb/bin/sh /var/jb/prep.sh

@@ -102,7 +102,9 @@ SKIP_PREFIX = ('usr/share/tokenizer/', 'usr/share/firmware/', 'usr/share/mecabra
 BIG_PROGRAM = 10 << 20           # daemons bigger than this (locationd, lskdd, ...) are not on the way to the screen
 # ... but these are wanted all the same: locationd is CoreMotion's server (device motion: the gyroscope's parallax,
 # the compass's heading, steps) -- with the S20's sensor hub running (shub=6) it has something to serve (B, 2026-11-06)
-BIG_PROGRAM_WANTED = ('usr/libexec/locationd',)
+# The iOS 16 wallpaper gallery is populated on demand by duetexpertd.
+# Keep the executable alongside the stock job even over the daemon size limit.
+BIG_PROGRAM_WANTED = ('usr/libexec/locationd', 'usr/libexec/duetexpertd')
 # sound, outside the directories above: the virtual audio device, a plug-in that all of mediaserverd's
 # audio goes through, with its tunings (signal processing chains) for this model and for any, and the
 # system's own sounds. Not the neural networks among the tunings, nor the sounds of the watch.
@@ -174,6 +176,15 @@ def wanted_file(path, size):
         return True
     if path.startswith(('usr/libexec/', 'usr/sbin/')):
         return size <= BIG_PROGRAM or path in BIG_PROGRAM_WANTED
+    # Keep PosterBoard previews and the system poster providers' artwork.
+    # Generic app and framework trimming otherwise discards HEIC, large
+    # asset catalogs and even the provider executable on some images.
+    if path.startswith(('Applications/PosterBoard.app/',
+                        'System/Library/PrivateFrameworks/WallpaperKit.framework/',
+                        'System/Library/PrivateFrameworks/PosterKit.framework/',
+                        'System/Library/PrivateFrameworks/PosterBoard.framework/')):
+        if path.lower().endswith(('.heic', '.car', '.caml', '.png', '.jpg', '.jpeg')) or '.appex/' in path:
+            return True
     if path.startswith(('Applications/', HEALTH)):
         return not path.lower().endswith(SKIP_APP_EXT) and '.mlmodelc/' not in path
     if path.startswith(FRAMEWORKS):

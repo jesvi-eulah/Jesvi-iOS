@@ -29,6 +29,8 @@ static int set_rate(unsigned domain, uint32_t khz) {
     (void)domain; (void)khz; request_calls++; return request_result;
 }
 static int efficiency_auto = 1;
+static int gov_quiet, gov_warm, gov_battery_stage;
+static uint32_t perf_profile = 1, m5_max_khz, gpu_max_khz, gpu_policy_cap;
 static int efficiency, redwood_screen_on = 1, redwood_lowpower;
 static unsigned prof_sleep = 1, prof_lpm = 1;
 enum { PROF_NORMAL, PROF_LPM, PROF_OFF };
@@ -93,7 +95,23 @@ int main(void) {
     redwood_screen_on = 0;
     assert(power_profile() == PROF_OFF);
     assert(profile_cap(4, 2028000, power_profile()) == 421000);
-    assert(profile_cap(3, 800000, power_profile()) == 377000);
+    assert(profile_cap(3, 800000, power_profile()) == domains[3].safe);
+    efficiency = 0;
+    gov_quiet = 1;
+    gov_battery_stage = 1;
+    assert(profile_cap(1, 2504000, PROF_NORMAL) == 2106000);
+    assert(profile_cap(2, 2730000, PROF_NORMAL) == 1274000);
+    assert(profile_cap(3, 800000, PROF_NORMAL) == 572000);
+    gov_battery_stage = 2;
+    assert(profile_cap(1, 2504000, PROF_NORMAL) == 1794000);
+    assert(profile_cap(3, 800000, PROF_NORMAL) == 455000);
+    assert(profile_cap(4, 2028000, PROF_NORMAL) == 1352000);
+    assert(profile_cap(4, 2028000, PROF_OFF) == 421000);
+    gpu_policy_cap = 377000;
+    assert(profile_cap(3, 800000, PROF_NORMAL) == 377000);
+    assert(profile_cap(3, 156000, PROF_NORMAL) == 156000);
+    gov_battery_stage = 0;
+    assert(profile_cap(1, 2504000, PROF_NORMAL) == 2504000);
     puts("PASS: efficiency caps, normal restoration, thermal/target limits, LPM and screen-off precedence");
 }
 '''

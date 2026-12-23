@@ -43,6 +43,7 @@
 #include <os/atomic_private.h>
 #include <pexpert/pexpert.h>
 #include <sys/redwood_mali.h>
+#include <sys/redwood_interactive.h>
 #include <sys/redwood_m2m.h>
 #include <sys/proc.h>
 #include <sys/systm.h>
@@ -926,6 +927,7 @@ static bool use_irq;
  * An empty queue still sleeps on the interrupt: idle is unchanged.
  */
 static uint32_t mali_spin_us = 2000;
+extern uint32_t redwood_gpu_spin_budget_us(uint32_t requested);
 static uint64_t stat_spun, stat_spin_hits;
 static int job_irq_event;
 static uint64_t stat_irqs;
@@ -965,37 +967,23 @@ gpu_cycles(void)
 }
 
 /*
- * The GPU's busy time since boot, per kind of job (fragment, vertex/tiler/compute), never reset: what the
- * clock governor (redwood_exynos_acpm.c) reads its load from, through redwood_mali_busy_pct.
+ * scheduler() issues one job and waits for completion before starting
+ * another. Keep a single monotonic total for the governor. gpu_time
+ * retains the individual job classes for the five-second log.
  */
-static uint64_t gpu_busy_total[2];
+static uint64_t gpu_busy_total;
 
-/* The GPU's load since the caller's last call, in percent of wall time: the busier of the two kinds of job
- * (they overlap). -1 before the first job. One caller (the governor's thread). */
+/* One reader (the governor). Its first call establishes the baseline. */
 int redwood_mali_busy_pct(void);
 int
 redwood_mali_busy_pct(void)
 {
-	static uint64_t last_at, last_busy[2];
-	uint64_t now = mach_absolute_time(), b0 = gpu_busy_total[0], b1 = gpu_busy_total[1], d0, d1, wall;
-
-	if (last_at == 0) {
-		last_at = now;
-		last_busy[0] = b0;
-		last_busy[1] = b1;
-		return -1;
-	}
-	wall = now - last_at;
-	d0 = b0 - last_busy[0];
-	d1 = b1 - last_busy[1];
+	static uint64_t last_at, last_busy;
+	uint64_t now = mach_absolute_time(), busy = os_atomic_load(&gpu_busy_total, relaxed);
+	int pct = last_at ? rw_serial_gpu_pct(busy - last_busy, now - last_at) : -1;
 	last_at = now;
-	last_busy[0] = b0;
-	last_busy[1] = b1;
-	if (wall == 0) {
-		return -1;
-	}
-	d0 = d0 > d1 ? d0 : d1;
-	return d0 >= wall ? 100 : (int)(d0 * 100 / wall);
+	last_busy = busy;
+	return pct;
 }
 
 /*
@@ -1009,8 +997,7 @@ redwood_mali_busy_pct(void)
  * every other frame was dropped (33-50 ms gaps). Ordinary frames' jobs end in 1-2 ms.
  */
 #define GPU_SLOW_JOB_NS         (3 * NSEC_PER_MSEC)
-uint32_t redwood_mali_slow_jobs;
-extern int redwood_gov_wake;
+extern void redwood_gpu_slow_wake(uint64_t now);
 
 static void
 gpu_time_done(unsigned slot, uint64_t ran, uint64_t now)
@@ -1019,10 +1006,9 @@ gpu_time_done(unsigned slot, uint64_t ran, uint64_t now)
 
 	absolutetime_to_nanoseconds(ran, &ns);
 	if (ns > GPU_SLOW_JOB_NS) {
-		redwood_mali_slow_jobs++;
-		thread_wakeup((event_t)&redwood_gov_wake);
+		redwood_gpu_slow_wake(now);
 	}
-	gpu_busy_total[slot] += ran;
+	os_atomic_add(&gpu_busy_total, ran, relaxed);
 	gpu_time.count[slot]++;
 	gpu_time.busy[slot] += ran;
 	gpu_time.longest[slot] = ran > gpu_time.longest[slot] ? ran : gpu_time.longest[slot];
@@ -1087,19 +1073,24 @@ scheduler(__unused void *parameter, __unused wait_result_t result)
 			}
 		}
 		unsigned slot = (running->requirements & REDWOOD_MALI_JOB_FS) ? 0 : 1;
+		/* Read queue ownership under the lock. Charge the IRQ path's spin
+		 * budget once per job, including any timed rechecks of that job. */
+		uint32_t spin_us = job_tail - job_head > 1 ? mali_spin_us : 0;
+		if (use_irq && spin_us) spin_us = redwood_gpu_spin_budget_us(spin_us);
 
 		lck_mtx_unlock(&mali_lock);
 		bool spun_done = false;
 
-		if (mali_spin_us != 0 && job_tail - job_head > 1) {
+		if (spin_us) {
 			/* more jobs wait: look for this one's end without sleeping (see mali_spin_us) */
 			uint32_t bits = (1U << slot) | (1U << (16 + slot));
 			uint64_t until, now;
 
-			nanoseconds_to_absolutetime((uint64_t)mali_spin_us * NSEC_PER_USEC, &until);
-			until += mach_absolute_time();
-			stat_spun++;
-			do {
+			nanoseconds_to_absolutetime((uint64_t)spin_us * NSEC_PER_USEC, &until);
+			now = mach_absolute_time();
+			until += use_irq ? started : now;
+			if (now < until) stat_spun++;
+			while (now < until) {
 				if ((mr(JOB_INT_RAWSTAT) & bits) != 0 || mr(MMU_INT_RAWSTAT) != 0) {
 					spun_done = true;
 					stat_spin_hits++;
@@ -1107,7 +1098,7 @@ scheduler(__unused void *parameter, __unused wait_result_t result)
 				}
 				__builtin_arm_yield();
 				now = mach_absolute_time();
-			} while (now < until);
+			}
 		}
 		if (spun_done) {
 			/* done while looking: straight on to the next job */

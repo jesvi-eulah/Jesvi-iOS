@@ -2341,7 +2341,9 @@ redwood_ufs_init(void)
 		}
 	}
 
-	/* the whole storage, every logical unit, for iOS's capacity (iokit/Kernel/RedwoodStorage.cpp) */
+	/* UEFI also lists other block devices (e.g. a 512-byte-sector card).
+	 * On native-only boots count only units identified on our UFS controller
+	 * by matching their GPTs. Unit numbers are not necessarily contiguous. */
 	{
 		extern void RedwoodStorageReport(unsigned long long bytes);
 		uint64_t total = 0;
@@ -2350,6 +2352,10 @@ redwood_ufs_init(void)
 			const struct loader_block_part *e = &ufs_page->part[i];
 
 			if (e->flags & BLOCK_PART_UNIT) {
+				if (ufs_native_only && ufs_native_mapped && ufs_lun[i] == 0xff) {
+					ufs_log("ufs: %s: no verified native LUN, excluded from disk0\n", e->name);
+					continue;
+				}
 				ufs_log("ufs: %s (LUN %u): %llu blocks of %u bytes, %llu MB\n", e->name, e->lun, e->blocks,
 				    e->block_size, (e->blocks * e->block_size) >> 20);
 				total += e->blocks * e->block_size;
@@ -2357,7 +2363,8 @@ redwood_ufs_init(void)
 		}
 		/* with ufs_win (IOS_DATA_GB in release.conf) the rest of userdata is not iOS's: leave it out of the capacity */
 		if (ufs_write_part >= 0 && ufs_write_end - ufs_write_first < UFS_Y2S_DATA_BLOCKS) {
-			total -= (UFS_Y2S_DATA_BLOCKS - (ufs_write_end - ufs_write_first)) * 4096ULL;
+			uint64_t reserved = (UFS_Y2S_DATA_BLOCKS - (ufs_write_end - ufs_write_first)) * 4096ULL;
+			total = total > reserved ? total - reserved : 0;
 		}
 		ufs_log("ufs: the storage: %llu MB in all, given to iOS as disk0\n", total >> 20);
 		RedwoodStorageReport(total);

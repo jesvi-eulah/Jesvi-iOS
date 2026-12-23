@@ -5,6 +5,21 @@ run-name: >-
   · writes ${{ inputs.writes }}
 # Same build.sh release as local builds; public image output requires explicit opt-in.
 on:
+  workflow_call:
+    inputs:
+      s20: {type: boolean, default: false}
+      s20plus: {type: boolean, default: false}
+      s20ultra: {type: boolean, default: true}
+      runner: {type: string, default: hosted}
+      mode: {type: string, default: fresh}
+      writes: {type: string, required: true}
+      outputs: {type: string, default: 'twrp restore'}
+      version: {type: string, required: true}
+      data_gb: {type: string, default: all}
+      disable_mods: {type: string, default: ''}
+      keep_days: {type: string, default: '90'}
+      release_tag: {type: string, default: ''}
+      release_state: {type: string, default: draft}
   workflow_dispatch:
     inputs:
       s20:
@@ -22,7 +37,7 @@ on:
       runner:
         description: GitHub macOS 15 (hosted), GitHub macOS 26, or a provisioned private Mac
         type: choice
-        options: [hosted, macos-26, self-hosted]
+        options: [hosted, macos-26, macos-15-intel, self-hosted]
         default: hosted
       mode:
         description: Install mode (fresh erases userdata; update requires existing iOS data)
@@ -140,7 +155,10 @@ jobs:
       matrix:
         target: [x1slte]
     environment: private-images
-    runs-on: &phone-runner ${{ inputs.runner == 'self-hosted' && fromJSON('["self-hosted", "macOS", "exynos990-private"]') || (inputs.runner == 'macos-26' && 'macos-26' || 'macos-15') }}
+    runs-on: &phone-runner >-
+      ${{ inputs.runner == 'self-hosted' && fromJSON('["self-hosted", "macOS", "exynos990-private"]') ||
+      inputs.runner == 'macos-15-intel' && 'macos-15-intel' ||
+      inputs.runner == 'macos-26' && 'macos-26' || 'macos-15' }}
     timeout-minutes: 360
     env: &phone-env
       RELEASE_OUT: dist/release-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.target }}
@@ -285,6 +303,11 @@ jobs:
           printf '%s\n' "$INPUTS_AGE_KEY" | age --decrypt --identity - "$RUNNER_TEMP/y2s/y2s-board-inputs.tar.gz.age" |
             tar -xzf - -C inputs/y2s Mu-y2s.img stock-boot-dtbh.img SHA256SUMS
           (cd inputs/y2s && shasum -a 256 -c SHA256SUMS)
+      - name: Stage and preflight Sileo for S20 Ultra
+        if: matrix.target == 'z3s'
+        run: |
+          bash tools/mk-jb.sh
+          bash tools/check-jb.sh
       - name: Build everything release.conf asks for
         env:
           WRITES_INPUT: ${{ inputs.writes }}

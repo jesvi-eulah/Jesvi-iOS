@@ -33,6 +33,9 @@ def key(root, ios):
         inputs['ios/' + name] = ios / name
     optional = ('fw-audio', 'fw-sound', 'jb/root/var/jb', 'apps',
                 'userland/obj/RedwoodTriangle.app')
+    target = os.environ.get('JESVI_TARGET', '')
+    if target != 'z3s':
+        optional += ('userland/defaults/wallpaper/PRBPosterExtensionDataStore',)
     for name in optional:
         p = root / name
         if p.exists():
@@ -45,7 +48,8 @@ def key(root, ios):
     if toolchain.exists():
         inputs['toolchain'] = toolchain
     # All build options accepted by the system stage; future recipe edits invalidate the key.
-    return fingerprint(inputs, {'stage': 'system-v1', 'SILEO_BIN': 'chmod cp mkdir mv rm',
+    return fingerprint(inputs, {'stage': 'system-v1', 'target': target,
+                                'SILEO_BIN': 'chmod cp mkdir mv rm',
                                 'present': sorted(inputs), 'python': platform.python_version(),
                                 'zlib': zlib.ZLIB_VERSION})
 

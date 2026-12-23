@@ -126,6 +126,7 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 		sta_calls = true;
 		lck_mtx_unlock(&sta_lock);
 
+		if (!do_scan) sta_last_scan_at = 0;
 		if (power) {
 			struct redwood_sta_state *state = kalloc_data(sizeof(*state), Z_WAITOK | Z_ZERO);
 			bool was_joined = false;
@@ -187,9 +188,8 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 				heard_count = 0;
 				lck_mtx_unlock(&sta_lock);
 				ops->heard(heard_one, NULL);
-				if (broad && error == 0) {
-					sta_last_scan_at = mach_absolute_time();
-				}
+				/* A channel-specific result cannot answer a later full scan. */
+				sta_last_scan_at = broad && error == 0 ? mach_absolute_time() : 0;
 				redwood_apple80211_event(REDWOOD_STA_SCAN_DONE, error);
 			}
 		}
@@ -216,6 +216,7 @@ redwood_sta_attach(const struct redwood_sta_ops *ops)
 			lck_mtx_sleep(&sta_lock, LCK_SLEEP_DEFAULT, (event_t)&sta_calls, THREAD_UNINT);
 		}
 		heard_count = channel_count = 0;
+		sta_last_scan_at = 0;
 		lck_mtx_unlock(&sta_lock);
 		return;
 	}

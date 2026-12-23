@@ -66,7 +66,8 @@ __attribute__((constructor)) static void start(void)
     }
     /* Bounded startup sweep covers layers attached after the first visible window.
      * No repeating background timer and no filesystem diagnostics. */
-    for (unsigned n=1;n<=30;n++)
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,n*NSEC_PER_SEC),
-                       dispatch_get_main_queue(),^{prepare_windows();});
+    static const unsigned delays[] = {1, 2, 4, 8, 16, 30};
+    for (unsigned i=0; i<sizeof(delays)/sizeof(delays[0]); i++)
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,delays[i]*NSEC_PER_SEC),
+                       dispatch_get_main_queue(),^{schedule_windows();});
 }

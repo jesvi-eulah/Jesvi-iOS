@@ -77,6 +77,8 @@ jobs:
       - name: Verify kernel checksum (including cache hits)
         working-directory: out/kernel
         run: shasum -a 256 -c SHA256SUMS
+      - name: Compile z3s voice and SMS components for iOS
+        run: bash ci/check-z3s-phone.sh
       - name: Save source-only cache on trusted pushes
         if: steps.cache.outputs.cache-hit != 'true' && github.event_name != 'pull_request'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4

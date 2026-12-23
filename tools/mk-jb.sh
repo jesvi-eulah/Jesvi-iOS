@@ -70,8 +70,8 @@ mkdir -p "$TMP/control" && tar -C "$TMP/control" -xf "$TMP"/control.tar.* 2>/dev
 # ElleKit: the tweak-injection framework (Cydia Substrate's modern replacement). It is what loads a
 # tweak's .dylib into a process and does the function and method hooking; on a rootless jailbreak the
 # jailbreak itself installs it, and it is not in the apt repository, so it is fetched here from its own
-# distribution. Its libraries are fat (arm64 and arm64e): the arm64 slice runs on this phone's
-# Qualcomm chip. mobilesubstrate and org.coolstar.libhooker are virtual packages it Provides, which is
+# distribution. Its libraries are fat (arm64 and arm64e): the arm64 slice runs on this Exynos 990.
+# mobilesubstrate and org.coolstar.libhooker are virtual packages it Provides, which is
 # what preferenceloader and nearly every tweak depend on. The loader /var/jb/usr/lib/TweakLoader.dylib
 # (ellekit/libinjector) reads /var/jb/usr/lib/TweakInject/*.plist, matches the process by the Filter
 # and dlopens the tweak; src/init.c (etc/inject.conf) inserts it into SpringBoard, Preferences and the
@@ -102,17 +102,42 @@ ln -s /var/jb/usr/lib/TweakInject "$OUT/root/var/jb/Library/MobileSubstrate/Dyna
 # the bootstrap is a snapshot, and some of it is older than the repository (debianutils, launchctl).
 # apt on the phone would upgrade them, but only over the network and only after a boot, while what is
 # in the image is what a first boot has. PREINSTALL names them; mobilesubstrate is not among them
-# because there is no such package -- ElleKit above Provides it.
+# because there is no such package -- ElleKit above Provides it. PreferenceLoader comes from the
+# palera1n rootless index below; Procursus still publishes the older 2.2.6 package.
 # OpenSSH among them: with the phone's radio up (wifi=1) a shell on the running system costs
 # seconds instead of a rebuilt image and a six-minute boot, which changes how the rest of this
 # port can be worked on. Nothing starts it -- a scenario does (userland/rc.jobs.ssh) -- and the
 # key that lets anyone in is not in the repository. dropbear would have been smaller, but its
 # package here depends on libtomcrypt1 and libtommath1, which are in no suite of this repository.
-PREINSTALL=${PREINSTALL-"debianutils launchctl preferenceloader openssh-server openssh-client openssh-sftp-server libssl3 libmd0"}
+PREINSTALL=${PREINSTALL-"debianutils launchctl openssh-server openssh-client openssh-sftp-server libssl3 libmd0"}
 if [ -n "$PREINSTALL" ]; then
 	get "$MIRROR/dists/iphoneos-arm64-rootless/$SUITE/main/binary-iphoneos-arm64/Packages" Packages
-	MIRROR="$MIRROR" python3 "$ROOT/tools/jb-preinstall.py" "$OUT/root" "$OUT/debs/Packages" "$OUT/debs" $PREINSTALL
+	MIRROR="$MIRROR" JB_ARCH=iphoneos-arm64 python3 "$ROOT/tools/jb-preinstall.py" "$OUT/root" "$OUT/debs/Packages" "$OUT/debs" $PREINSTALL
 fi
+
+# PreferenceLoader 2.2.8, the current rootless package. Install it after Procursus so its
+# PreferenceLoader.dylib and libprefs.dylib replace the older preinstall without downgrading any
+# future newer version. jb-preinstall verifies the SHA256 from the repository index and restricts
+# selection to iphoneos-arm64. It also restores ElleKit's DynamicLibraries -> TweakInject link.
+PREFERENCES_MIRROR=https://repo.palera.in
+get "$PREFERENCES_MIRROR/Packages" Packages.palera1n
+MIRROR="$PREFERENCES_MIRROR" JB_ARCH=iphoneos-arm64 python3 "$ROOT/tools/jb-preinstall.py" \
+	"$OUT/root" "$OUT/debs/Packages.palera1n" "$OUT/debs" preferenceloader
+
+# The 2.2.8 package uses a bare OpenStep assignment (a .strings fragment).
+# Give the port's CFPropertyList reader an unambiguous plist dictionary.
+# Only translate that exact filter, preserving the original Settings bundle scope.
+python3 - "$OUT/root/var/jb/usr/lib/TweakInject/PreferenceLoader.plist" <<'EOF'
+from pathlib import Path
+import plistlib
+import sys
+
+path = Path(sys.argv[1])
+if path.is_symlink() or not path.is_file():
+    sys.exit("mk-jb.sh: missing regular PreferenceLoader filter")
+if b"".join(path.read_bytes().split()) == b'Filter={Bundles=("com.apple.Preferences");};':
+    path.write_bytes(plistlib.dumps({"Filter": {"Bundles": ["com.apple.Preferences"]}}))
+EOF
 
 # the repositories Sileo starts with: Procursus itself, where everything here came from
 mkdir -p "$OUT/root/var/jb/etc/apt/sources.list.d"

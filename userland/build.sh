@@ -27,9 +27,11 @@
 #                                   a directory). This goes into the boot volume, which every recipe
 #                                   carries and which the flash recipe puts in RAM, so its size is paid
 #                                   for at every boot -- a few megabytes, not more
-#                      RC_JOBS=<file> what the job com.redwood.demo runs: rc.jobs (default), or
-#                                   rc.jobs.unlock, which also swipes the lock screen away (for the phone,
-#                                   where nothing else can touch the screen yet).
+#                      RC_JOBS=<file> what the job com.redwood.demo runs: rc.jobs.daily (default without
+#                                   a package prefix), rc.jobs.jb-boot (Sileo setup when one is staged),
+#                                   rc.jobs (CPU and service stress diagnostics), or rc.jobs.unlock,
+#                                   which also swipes the lock screen away (for the phone, where nothing
+#                                   else can touch the screen yet).
 #                                   A job list cannot assume a shell. iOS 16.5's own root has none at all
 #                                   -- /bin is df and ps, and nothing else -- so a line beginning /bin/sh
 #                                   fails with "No such file or directory" and status 127 on a flash-root
@@ -82,6 +84,9 @@ source ./software-passcode-config.sh
 CC="xnu-clang -arch arm64 -Os -static -nostdlib -ffreestanding -fno-stack-protector -fno-builtin -Wall -Wextra"
 LD="-Wl,-e,_start -Wl,-pagezero_size,0x100000000"
 DYN="xnu-clang -arch arm64 -isysroot ${THEOS:-$HOME/theos}/sdks/iPhoneOS16.5.sdk -O1"
+if [ "${JESVI_TARGET:-}" = z3s ]; then
+	DYN="$DYN -DRW_METAL_PERF=0 -DRW_Z3S_SETTINGS=1"
+fi
 IOS=${IOS_INPUT_DIR:-../sysimage}
 CACHE=$IOS/20F66__iPhone10,3_6
 # ios165/rootfs and ios165/cryptex must be this copy's own directories of hard links, the way
@@ -502,14 +507,24 @@ if [ -d $IOS/rootfs/usr/lib ]; then
 	# phone booted with the jobs (com.redwood.telephonyd, callservicesd) but not their programs: no calls, no texts.
 	# callservicesd (5 MB, too big for this image) comes from the system image (/System/Library/Redwood/Phone).
 	mkdir -p root/seed; : > root/etc/seed.list
+	if [ "${JESVI_TARGET:-}" = z3s ] && [ -z "$PREBUILT" ]; then
+		bash ../tools/cellular/build-z3s.sh
+	fi
 	for x in redwood-ims:755:/private/var/root/redwood-ims \
 	         redwood-telephonyd:755:/private/var/jb/redwood/bin/redwood-telephonyd \
 	         libredwood-calls.dylib:755:/private/var/jb/redwood/lib/libredwood-calls.dylib \
 	         RedwoodSMS.dylib:755:/private/var/jb/usr/lib/TweakInject/RedwoodSMS.dylib \
 	         RedwoodCellular.dylib:644:/private/var/jb/usr/lib/TweakInject/RedwoodCellular.dylib; do
 		f=${x%%:*}; rest=${x#*:}; mode=${rest%%:*}; dst=${rest#*:}
-		if [ -f ../prebuilt/userland/$f ]; then cp ../prebuilt/userland/$f root/seed/$f; printf '%s\t0\t0\t%s\t/seed/%s\n' $mode $dst $f >> root/etc/seed.list
-		else echo "build.sh: prebuilt/userland/$f missing: a fresh phone will have no calls/texts piece $dst" >&2; fi
+		phone_src=../prebuilt/userland/$f
+		if [ "${JESVI_TARGET:-}" = z3s ] && [ -z "$PREBUILT" ]; then
+			case "$f" in
+				redwood-ims|RedwoodSMS.dylib|RedwoodCellular.dylib) phone_src=obj/z3s-cellular/$f ;;
+			esac
+			[ -s "$phone_src" ] || { echo "build.sh: missing phone component $phone_src" >&2; exit 1; }
+		fi
+		if [ -f "$phone_src" ]; then cp "$phone_src" "root/seed/$f"; printf '%s\t0\t0\t%s\t/seed/%s\n' "$mode" "$dst" "$f" >> root/etc/seed.list
+		else echo "build.sh: $phone_src missing: a fresh phone will have no calls/texts piece $dst" >&2; fi
 	done
 	for x in RedwoodSMS RedwoodCellular; do
 		[ -f ../tools/cellular/$x.plist ] && cp ../tools/cellular/$x.plist root/seed/$x.plist &&
@@ -611,6 +626,9 @@ if [ -d $IOS/rootfs/usr/lib ]; then
 	mkdir -p root/dev root/private/var
 	mkdir -p root/lib
 	cp obj/libredwood.dylib obj/libredwood-sb.dylib root/lib/
+	if [ "${JESVI_TARGET:-}" = z3s ] && [ -z "$PREBUILT" ]; then
+		cp obj/z3s-cellular/libredwood-still.dylib root/lib/
+	fi
 	[ ! -f obj/libredwood-touchid-ui.dylib ] || cp obj/libredwood-touchid-ui.dylib root/lib/
 	[ -f obj/libredwood-media.dylib ] && cp obj/libredwood-media.dylib root/lib/     # (as with cpu_test)
 	[ -f obj/libredwood-store.dylib ] && cp obj/libredwood-store.dylib root/lib/
@@ -663,6 +681,12 @@ if [ -d $IOS/rootfs/usr/lib ]; then
 		# and with it the pipeline and the whole build under set -e, fail -- which is what a tree
 		# with only prebuilt/userland in it does, since not every injection library is shipped there
 		/redwood/lib/*) if [ -f "root/lib/${library#/redwood/lib/}" ]; then echo "$library $names"; fi ;;
+		/var/jb/usr/lib/libredwood-duet.dylib)
+			# The optional helper from the development phone is absent on a
+			# clean z3s image. A missing inserted library breaks gallery startup.
+			if [ "${JESVI_TARGET:-}" != z3s ] || [ -f "../jb/root$library" ]; then
+				echo "$library $names"
+			fi ;;
 		*) echo "$library $names" ;;
 		esac
 	done > root/etc/inject.conf
@@ -715,7 +739,13 @@ if [ -d $IOS/rootfs/usr/lib ]; then
 		done
 	fi
 	cp ${RC:-rc.launchd} root/etc/rc
-	cp ${RC_JOBS:-rc.jobs} root/etc/rc.jobs
+	if [ -n "${RC_JOBS-}" ]; then
+		cp "$RC_JOBS" root/etc/rc.jobs
+	elif [ -d ../jb/root/var/jb ]; then
+		cp rc.jobs.jb-boot root/etc/rc.jobs
+	else
+		cp rc.jobs.daily root/etc/rc.jobs
+	fi
 	cp m2m.tour root/etc/m2m.tour        # mali2metal's standard tour (rwlogd GET /tour)
 	# QUIET=1: launchd's own standard error goes nowhere (src/init.c). It says a few thousand
 	# lines about its own business in the first minutes and pushes everything else out of the
@@ -1032,6 +1062,10 @@ fi
 
 # --- the system image -----------------------------------------------------------------------------
 SYSTEM_CACHE_HIT=0
+# A previous raw system.apfs may contain a different target's wallpaper seed.
+if [ "${JESVI_TARGET:-}" = z3s ] && [ -z "${HACKIOS_IMAGE_CACHE:-}" ]; then
+	SYSTEM=1
+fi
 if [ -n "${HACKIOS_IMAGE_CACHE:-}" ]; then
 	cache_rc=0
 	python3 ../tools/release/system_cache.py restore --ios "$IOS" ${SYSTEM:+--force} || cache_rc=$?
@@ -1075,7 +1109,9 @@ if [ -f $IOS/system.manifest ] && [ -f $CACHE/dyld_shared_cache_arm64 ] &&
 	# init copies it into a data volume that has no poster store yet (userland/src/init.c, default_wallpaper); a
 	# phone with wallpapers of its own is never touched. 3.5 MB (the editing source is HEIC; snapshots are left out,
 	# PosterBoard renders them again).
-	if [ -d defaults/wallpaper/PRBPosterExtensionDataStore ]; then
+	# On z3s leave a clean store to iOS 16. PosterBoard creates its own default
+	# pair from Apple's original assets and retains any later user selection.
+	if [ "${JESVI_TARGET:-}" != z3s ] && [ -d defaults/wallpaper/PRBPosterExtensionDataStore ]; then
 		mkdir -p sysroot/System/Library/Redwood/DefaultWallpaper
 		cp -R defaults/wallpaper/PRBPosterExtensionDataStore sysroot/System/Library/Redwood/DefaultWallpaper/
 		find sysroot/System/Library/Redwood/DefaultWallpaper -type d -exec chmod 0777 {} +
@@ -1143,6 +1179,12 @@ if [ -f $IOS/system.manifest ] && [ -f $CACHE/dyld_shared_cache_arm64 ] &&
 		for app in sysroot/jb/Applications/*.app; do
 			[ -d "$app" ] && cp -a "$app" sysroot/Applications/
 		done
+		[ -f sysroot/Applications/Sileo.app/Info.plist ] || {
+			echo "build.sh: Sileo.app was not copied into the system image" >&2; exit 1;
+		}
+		[ -u sysroot/Applications/Sileo.app/giveMeRoot ] || {
+			echo "build.sh: Sileo's giveMeRoot lost its set-user-ID bit" >&2; exit 1;
+		}
 		# Sileo moves, copies and removes files as root with /bin/mv, /bin/cp, /bin/rm, /bin/mkdir and
 		# /bin/chmod -- where a jailbreak with a writable root keeps them -- and iOS's /bin has df and ps
 		# alone: every one of those spawns failed with nothing said, and the package it had downloaded never

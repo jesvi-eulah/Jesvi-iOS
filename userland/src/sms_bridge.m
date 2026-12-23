@@ -11,6 +11,7 @@
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -131,7 +132,7 @@ static id rw_session(void)
 static void rw_probe(void)
 {
     if (![[NSFileManager defaultManager] fileExistsAtPath:@"/var/tmp/redwood-cell/sms-probe"]) return;
-    [[NSFileManager defaultManager] removeItemAtPath:@"/var/tmp/redwood-cell/sms-probe" error:nil];
+    [[NSFileManager defaultManager] removeItemAtPath:@"/var/tmp/redwood-cell/sms-probe" error:NULL];
     id session = rw_session();
     if (!session) { rw_log(@"probe: no session"); return; }
     RWSMS *p = [RWSMS new]; p.tag = @"message"; p.GUID = [[NSUUID UUID] UUIDString]; p.sender = @"+919999999999";
@@ -177,16 +178,22 @@ static id rw_make(const char *base, NSDictionary *values)
         objc_setAssociatedObject(o, (const void *)NSSelectorFromString(k), values[k], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     return o;
 }
+static BOOL rw_digi_ro(void)
+{
+    NSString *state = [NSString stringWithContentsOfFile:@"/var/tmp/redwood-cell/state"
+                                              encoding:NSUTF8StringEncoding error:NULL];
+    return [state containsString:@"\nsim_country ro\n"];
+}
 static id rw_sms(NSString *guid, NSString *from, NSDate *date, NSString *text)
 {
     long ptype = 0;   /* BlastDoorSMSCTPartContentWrapper -type: 0 plain (1 is SMIL: the plugin then reads -smil); a file overrides */
-    NSString *pt = [NSString stringWithContentsOfFile:@"/var/tmp/redwood-cell/sms-plain-type" encoding:NSUTF8StringEncoding error:nil];
+    NSString *pt = [NSString stringWithContentsOfFile:@"/var/tmp/redwood-cell/sms-plain-type" encoding:NSUTF8StringEncoding error:NULL];
     if (pt.length) ptype = pt.integerValue;
     id plain = rw_make("BlastDoorSMSCTPartPlain", @{@"plainTextContentBody": text});
     id wrap = rw_make("BlastDoorSMSCTPartContentWrapper", @{@"type": @(ptype), @"plain": plain});
     id part = rw_make("BlastDoorSMSCTPart", @{@"content": wrap, @"contentType": @"text/plain"});
     return rw_make("BlastDoorSMSMessage", @{@"GUID": guid, @"sender": from, @"date": date, @"items": @[part],
-        @"version": @"1", @"countryCode": @"in", @"recipients": @[], @"type": @0});
+        @"version": @"1", @"countryCode": rw_digi_ro() ? @"ro" : @"in", @"recipients": @[], @"type": @0});
 }
 
 /* ---- incoming ---- */
@@ -195,7 +202,7 @@ static void rw_deliver_inbox(void)
     /* incoming delivery is on; /var/mobile/Library/Preferences/com.redwood.sms-bridge-off turns it off (a text is taken out
      * of the inbox before it is handed over, so a crash in imagent never comes back for the same text) */
     if ([[NSFileManager defaultManager] fileExistsAtPath:@"/var/mobile/Library/Preferences/com.redwood.sms-bridge-off"]) return;
-    NSArray *names = [[[NSFileManager defaultManager] contentsOfDirectoryAtPath:RWIn error:nil]
+    NSArray *names = [[[NSFileManager defaultManager] contentsOfDirectoryAtPath:RWIn error:NULL]
         sortedArrayUsingSelector:@selector(compare:)];
     if (!names.count) return;
     id session = rw_session();
@@ -207,28 +214,27 @@ static void rw_deliver_inbox(void)
         NSString *path0 = [RWIn stringByAppendingPathComponent:name];
         /* taken out of the inbox before anything else: a crash below cannot come back for the same text */
         NSString *held = [RWIn stringByAppendingPathComponent:@"taken"];   /* inside the inbox: ours (mobile) to write */
-        [[NSFileManager defaultManager] createDirectoryAtPath:held withIntermediateDirectories:YES attributes:nil error:nil];
+        [[NSFileManager defaultManager] createDirectoryAtPath:held withIntermediateDirectories:YES attributes:nil error:NULL];
         NSString *path = [held stringByAppendingPathComponent:name];
         if (rename(path0.fileSystemRepresentation, path.fileSystemRepresentation)) {rw_log(@"inbox: cannot take %@ (errno %d)", name, errno);continue;}
-        NSString *all = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
+        NSString *all = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:NULL];
         NSArray *lines = [all componentsSeparatedByString:@"\n"];
-        if (lines.count < 3) { [[NSFileManager defaultManager] removeItemAtPath:path error:nil]; continue; }
+        if (lines.count < 3) { [[NSFileManager defaultManager] removeItemAtPath:path error:NULL]; continue; }
         NSString *from = lines[0];
         NSDate *date = [NSDate dateWithTimeIntervalSince1970:[lines[1] doubleValue]];
         NSString *text = [[lines subarrayWithRange:NSMakeRange(2, lines.count - 2)] componentsJoinedByString:@"\n"];
         /* 12 digits starting 91 = an Indian number without its plus */
-        if (from.length == 12 && [from hasPrefix:@"91"] && [from rangeOfCharacterFromSet:[[NSCharacterSet decimalDigitCharacterSet] invertedSet]].location == NSNotFound)
+        if (!rw_digi_ro() && from.length == 12 && [from hasPrefix:@"91"] && [from rangeOfCharacterFromSet:[[NSCharacterSet decimalDigitCharacterSet] invertedSet]].location == NSNotFound)
             from = [@"+" stringByAppendingString:from];
         id msg = rw_sms([[NSUUID UUID] UUIDString], from, date, text);
         if (!msg) return;
         @try {
             ((void (*)(id, SEL, id, id, id))objc_msgSend)(session, process, msg, nil, ^(void) {});
-            rw_log(@"delivered a text from %@ (%lu characters) to Messages", from.length > 4 ? [from substringFromIndex:from.length - 4] : from,
-                (unsigned long)text.length);
+            rw_log(@"delivered a text to Messages");
         } @catch (NSException *e) {
             rw_log(@"receive entry point threw %@: %@", e.name, e.reason);
         }
-        [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
+        [[NSFileManager defaultManager] removeItemAtPath:path error:NULL];
     }
 }
 
@@ -262,13 +268,20 @@ static void rw_send(id self, SEL _cmd, id item, id chatIdentifier, id chat, unsi
         rw_orig_send(self, _cmd, item, chatIdentifier, chat, style);
         return;
     }
-    [[NSFileManager defaultManager] createDirectoryAtPath:RWOut withIntermediateDirectories:YES attributes:nil error:nil];
+    [[NSFileManager defaultManager] createDirectoryAtPath:RWOut withIntermediateDirectories:YES attributes:nil error:NULL];
     NSString *tmp = [RWOut stringByAppendingPathComponent:[guid stringByAppendingString:@".tmp"]];
     NSString *msg = [RWOut stringByAppendingPathComponent:[guid stringByAppendingString:@".msg"]];
-    [[NSString stringWithFormat:@"%@\n%@", to, text] writeToFile:tmp atomically:NO encoding:NSUTF8StringEncoding error:nil];
-    rename(tmp.fileSystemRepresentation, msg.fileSystemRepresentation);
+    BOOL written = [[NSString stringWithFormat:@"%@\n%@", to, text]
+        writeToFile:tmp atomically:YES encoding:NSUTF8StringEncoding error:NULL];
+    if (!written || rename(tmp.fileSystemRepresentation, msg.fileSystemRepresentation)) {
+        [[NSFileManager defaultManager] removeItemAtPath:tmp error:NULL];
+        ((void (*)(id, SEL, unsigned int, id, BOOL))objc_msgSend)(self, sel_registerName("didReceiveError:forMessageID:forceError:"),
+            4, guid, YES);
+        rw_log(@"send: failed to queue");
+        return;
+    }
     @synchronized (rw_pending) { rw_pending[guid] = @[self, item, to, @(style), [NSDate date]]; }
-    rw_log(@"send: queued for VoLTE (%lu characters)", (unsigned long)text.length);
+    rw_log(@"send: queued for VoLTE");
 }
 
 static void rw_check_results(void)
@@ -296,10 +309,15 @@ static void rw_check_results(void)
         } else {
             ((void (*)(id, SEL, unsigned int, id, BOOL))objc_msgSend)(session, sel_registerName("didReceiveError:forMessageID:forceError:"),
                 4, guid, YES);
+            /* A late registration must not send a text already reported as failed. */
+            for (NSString *suffix in @[@".msg", @".retry.msg"]) {
+                NSString *path = [RWOut stringByAppendingPathComponent:[guid stringByAppendingString:suffix]];
+                [[NSFileManager defaultManager] removeItemAtPath:path error:NULL];
+            }
             rw_log(@"send: failed");
         }
-        [[NSFileManager defaultManager] removeItemAtPath:ok error:nil];
-        [[NSFileManager defaultManager] removeItemAtPath:fail error:nil];
+        [[NSFileManager defaultManager] removeItemAtPath:ok error:NULL];
+        [[NSFileManager defaultManager] removeItemAtPath:fail error:NULL];
         @synchronized (rw_pending) { [rw_pending removeObjectForKey:guid]; }
     }
 }
@@ -316,7 +334,7 @@ static void rw_work(void)
  * is only the fallback, e.g. when a folder is recreated (A, 2026-11-15: was a 2 s poll, up to 2 s each way). */
 static void rw_watch(NSString *dir)
 {
-    [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:NULL];
     int fd = open(dir.fileSystemRepresentation, O_EVTONLY);
     if (fd < 0) { rw_log(@"watch %@: %s (timer only)", dir.lastPathComponent, strerror(errno)); return; }
     dispatch_source_t src = dispatch_source_create(DISPATCH_SOURCE_TYPE_VNODE, (uintptr_t)fd,

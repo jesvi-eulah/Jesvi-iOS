@@ -8,7 +8,7 @@ mkdir -p "$CELLULAR_OUT"
 "${CC:-clang}" -target arm64-apple-ios16.5 -isysroot "$CELLULAR_SDK" \
     -O2 -Wall -Wextra -Werror -fobjc-arc -fblocks -dynamiclib \
     -F"$CELLULAR_SDK/System/Library/PrivateFrameworks" \
-    -framework Foundation -framework UIKit -framework Preferences \
+    -framework Foundation -framework UIKit -framework CoreGraphics -framework ImageIO -framework UniformTypeIdentifiers -framework Preferences \
     -install_name /var/jb/usr/lib/TweakInject/RedwoodCellular.dylib \
     userland/src/cellular_settings.m -o "$CELLULAR_OUT/RedwoodCellular.dylib"
 codesign -f -s - "$CELLULAR_OUT/RedwoodCellular.dylib"

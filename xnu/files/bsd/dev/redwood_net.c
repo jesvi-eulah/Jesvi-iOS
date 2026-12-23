@@ -13,7 +13,9 @@
  */
 #include <kern/clock.h>
 #include <kern/locks.h>
+#include <kern/sched_prim.h>
 #include <kern/thread.h>
+#include <os/atomic_private.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
 #include <net/bpf.h>
@@ -39,6 +41,40 @@ static LCK_MTX_DECLARE(net_tx_lock, &net_lck_grp);
 static const struct redwood_net_link *net_link;
 static bool net_link_up;
 static ifnet_t net_ifp;
+
+/* The radio has no receive interrupt. A send after an idle period is a
+ * reason to look for replies now, without polling faster while idle.
+ * The first packet wakes an armed wait. Later packets coalesce. */
+enum { NET_POLL_ACTIVE, NET_POLL_WAITING, NET_POLL_SENT };
+static unsigned net_poll_state;
+static uint32_t net_quiet;
+extern volatile int redwood_display_is_on;
+
+static void
+net_poll_kick(bool joined)
+{
+	if (net_quiet && net_link->wireless && (joined || redwood_display_is_on) &&
+	    os_atomic_xchg(&net_poll_state, NET_POLL_SENT, acq_rel) == NET_POLL_WAITING) {
+		thread_wakeup((event_t)&net_poll_state);
+	}
+}
+
+static void
+net_poll_wait(uint32_t ms)
+{
+	if (!net_quiet || !net_link->wireless || ms <= 2) {
+		delay_for_interval(ms, NSEC_PER_MSEC);
+		return;
+	}
+	/* Arm before publishing WAITING. A send between the last poll
+	 * and the arm leaves SENT behind so we skip the idle timeout. */
+	assert_wait_timeout((event_t)&net_poll_state, THREAD_UNINT, ms, NSEC_PER_MSEC);
+	if (os_atomic_cmpxchg(&net_poll_state, NET_POLL_ACTIVE, NET_POLL_WAITING, acq_rel)) {
+		thread_block(THREAD_CONTINUE_NULL);
+	} else {
+		clear_wait(current_thread(), THREAD_AWAKENED);
+	}
+}
 
 /* What has gone through: said once a minute while anything moves. */
 static struct {
@@ -133,6 +169,7 @@ net_output(ifnet_t ifp, mbuf_t packet)
 		lck_mtx_unlock(&net_tx_lock);
 	}
 	if (sent) {
+		net_poll_kick(false);
 		net_count.sent++;
 		net_count.sent_bytes += length;
 		ifnet_stat_increment_out(ifp, 1, (uint32_t)length, 0);
@@ -264,11 +301,11 @@ redwood_net_link_state(bool up)
 		return;
 	}
 	net_link_up = up;
+	if (up) net_poll_kick(true);
 	printf("net: the link (%s) is %s\n", net_link->name, up ? "up" : "down");
 	net_link_event(net_ifp, up ? KEV_DL_LINK_ON : KEV_DL_LINK_OFF);
 }
 
-extern volatile int redwood_display_is_on;     /* redwood_exynos_acpm.c */
 static uint32_t net_scroff_poll = 1;            /* boot-arg net_scroff_poll */
 
 /* The interface's own thread: for a link that wants to be asked, and for the minute's line in the log. */
@@ -277,10 +314,13 @@ net_thread(__unused void *parameter, __unused wait_result_t result)
 {
 	uint64_t said = 0, total;
 	unsigned quiet = 0;
-
 	PE_parse_boot_argn("net_scroff_poll", &net_scroff_poll, sizeof(net_scroff_poll));
 	for (unsigned tick = 1;; tick++) {
 		quiet = net_link->poll != NULL && net_link->poll() ? 0 : quiet + 1;
+		if (net_quiet && net_link->wireless &&
+		    os_atomic_xchg(&net_poll_state, NET_POLL_ACTIVE, acq_rel) == NET_POLL_SENT) {
+			quiet = 0;
+		}
 		/* about once a minute, if anything has moved since */
 		total = net_count.sent + net_count.received + net_count.dropped_out + net_count.dropped_in;
 		if (tick % 8192 == 0 && total != said) {
@@ -295,11 +335,19 @@ net_thread(__unused void *parameter, __unused wait_result_t result)
 		 * (~370 wakes a second measured in AOD). Off: 2 ms for 50 ms after a frame, 10 ms for half a second, then
 		 * 100 ms (a still link waits at most a tenth of a second; Wi-Fi power save adds as much anyway).
 		 * net_scroff_poll=0: as before. */
+		uint32_t ms;
 		if (!redwood_display_is_on && net_scroff_poll) {
-			delay_for_interval(quiet < 25 ? 2 : quiet < 75 ? 10 : 100, NSEC_PER_MSEC);
-			continue;
+			/* The station thread polls during scans and association.
+			 * Back off only while disconnected, wake on link-up even
+			 * with the panel off so DHCP is never left waiting. */
+			ms = quiet < 25 ? 2 : quiet < 75 ? 10 :
+			    net_quiet && net_link->wireless && !net_link_up ? 500 : 100;
+		} else if (net_quiet) {
+			ms = quiet < 50 ? 2 : quiet < 150 ? 10 : 25;
+		} else {
+			ms = quiet < 100 ? 2 : quiet < 1100 ? 10 : 25;
 		}
-		delay_for_interval(quiet < 100 ? 2 : quiet < 1100 ? 10 : 25, NSEC_PER_MSEC);
+		net_poll_wait(ms);
 	}
 }
 
@@ -340,6 +388,7 @@ redwood_net_attach(const struct redwood_net_link *link)
 		printf("net: en0 is on %s already; %s is not attached\n", net_link->name, link->name);
 		return false;
 	}
+	PE_parse_boot_argn("net_quiet", &net_quiet, sizeof(net_quiet));
 	net_link = link;
 	net_link_up = link->up;
 	error = ifnet_allocate_extended(&init, &ifp);

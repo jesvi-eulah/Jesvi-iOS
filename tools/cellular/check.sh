@@ -41,3 +41,6 @@ trap 'rm -rf "$CELLULAR_CHECK_DIR"' EXIT
 "${CC:-clang}" -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined \
     tools/cellular/tests/cp_ipc_test.c -o "$CELLULAR_CHECK_DIR/cp-ipc-test"
 "$CELLULAR_CHECK_DIR/cp-ipc-test"
+"${CC:-clang}" -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined \
+    tools/cellular/tests/modem_poll_test.c -o "$CELLULAR_CHECK_DIR/modem-poll-test"
+"$CELLULAR_CHECK_DIR/modem-poll-test"

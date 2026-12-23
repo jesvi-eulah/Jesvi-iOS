@@ -15,6 +15,7 @@ the prefix here and written into dpkg's database, replacing an older entry if th
 Nothing of the package's own scripts is run: these are plain file packages, and /var/jb/prep.sh does
 the little that the bootstrap's postinst scripts are needed for at every boot.
 """
+import hashlib
 import os
 import re
 import lzma
@@ -92,10 +93,19 @@ def field(stanza, name):
     return m.group(1).strip() if m else None
 
 
+def sha256_file(path):
+    digest = hashlib.sha256()
+    with open(path, 'rb') as f:
+        for block in iter(lambda: f.read(1024 * 1024), b''):
+            digest.update(block)
+    return digest.hexdigest()
+
+
 def main():
     if len(sys.argv) < 5:
         sys.exit(__doc__)
     prefix, index_path, debs, names = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:]
+    architecture = os.environ.get('JB_ARCH')
     jb = os.path.join(prefix, 'var/jb')
     status_path = os.path.join(jb, 'Library/dpkg/status')
     index = open(index_path, encoding='utf-8', errors='replace').read()
@@ -103,7 +113,7 @@ def main():
     best = {}
     for stanza in stanzas(index):
         name = field(stanza, 'Package')
-        if name in names:
+        if name in names and (architecture is None or field(stanza, 'Architecture') == architecture):
             version = field(stanza, 'Version') or '0'
             if name not in best or newer(version, field(best[name], 'Version') or '0'):
                 best[name] = stanza
@@ -128,6 +138,13 @@ def main():
             # curl, as the rest of tools/mk-jb.sh fetches: the repository turns away urllib
             if subprocess.run(['curl', '-sL', '--fail', '-o', deb, url]).returncode != 0:
                 sys.exit('jb-preinstall.py: cannot fetch %s' % url)
+        expected_sha256 = field(stanza, 'SHA256')
+        if not expected_sha256:
+            sys.exit('jb-preinstall.py: %s %s has no SHA256 in its Packages stanza' % (name, version))
+        actual_sha256 = sha256_file(deb)
+        if actual_sha256.lower() != expected_sha256.lower():
+            sys.exit('jb-preinstall.py: %s %s SHA256 mismatch: expected %s, got %s' %
+                     (name, version, expected_sha256, actual_sha256))
         # a .deb is an ar archive; its data holds the tree, under ./var/jb for a rootless package.
         # The member is found in the listing: "ar p" says nothing and still succeeds for a name that
         # is not in the archive, so asking for one that may not be there tells us nothing.
@@ -147,7 +164,17 @@ def main():
         with open(tmp, 'wb') as f:
             f.write(data)
         with tarfile.open(tmp) as tar:
-            for member in tar.getmembers():
+            members = tar.getmembers()
+            old_rel = 'var/jb/Library/MobileSubstrate/DynamicLibraries'
+            old_dir = os.path.join(jb, 'Library/MobileSubstrate/DynamicLibraries')
+            uses_old_dir = any(os.path.normpath(member.name.lstrip('./')).startswith(old_rel + os.sep)
+                               for member in members)
+            if uses_old_dir and os.path.islink(old_dir):
+                # A legacy package writes through ElleKit's old-directory link. Unlink it while
+                # extracting so tar cannot follow that absolute link outside this staging tree.
+                os.unlink(old_dir)
+                os.makedirs(old_dir, exist_ok=True)
+            for member in members:
                 path = os.path.normpath(member.name.lstrip('./'))
                 # only into the prefix, and never climbing out of it
                 if not path.startswith('var/jb/') or '..' in path.split('/'):

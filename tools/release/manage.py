@@ -108,11 +108,13 @@ def doctor(device, images=False, experimental_kernel=False):
     if ' ' in str(ROOT):
         problems.append('XNU makefiles require a checkout path without spaces')
     if images:
-        for p in ('sysimage/rootfs', 'sysimage/cryptex', 'sysimage/cryptex-app',
-                  'sysimage/system.manifest', 'sysimage/20F66__iPhone10,3_6/dyld_shared_cache_arm64',
-                  'inputs/x1slte/Mu-x1slte.img', 'inputs/x1slte/boot-dtb.img',
-                  'inputs/tools/avbtool.py', 'inputs/tools/testkey_rsa4096.pem',
-                  'inputs/toolchain.json', 'inputs/private-inputs.lock.json'):
+        required = ('sysimage/rootfs', 'sysimage/cryptex', 'sysimage/cryptex-app',
+                    'sysimage/system.manifest', 'sysimage/20F66__iPhone10,3_6/dyld_shared_cache_arm64',
+                    'inputs/tools/avbtool.py', 'inputs/tools/testkey_rsa4096.pem',
+                    'inputs/toolchain.json', 'inputs/private-inputs.lock.json')
+        if device not in Y2S_FAMILY:
+            required += ('inputs/x1slte/Mu-x1slte.img', 'inputs/x1slte/boot-dtb.img')
+        for p in required:
             if not (ROOT / p).exists():
                 problems.append(f'missing private/local input: {p}')
         for p in ('ssh', 'apps', 'common/devices/x1slte.local.conf', 'fw-wifi/network'):

@@ -18,8 +18,25 @@ sim = Path('/Library/Developer/CoreSimulator')
 if sim.is_dir():
     subprocess.run(['sudo', 'rm', '-rf', str(sim)], check=True)
 PY
-brew install coreutils gnu-tar gnu-sed findutils bison m4 sevenzip llvm lld ldid \
-  ninja meson cmake pkg-config autoconf automake libtool zstd age
+packages=(coreutils gnu-tar gnu-sed findutils bison m4 sevenzip llvm lld ldid
+  ninja meson cmake pkg-config autoconf automake libtool zstd age)
+if [[ $(uname -m) == x86_64 ]]; then
+  # Newer core revisions no longer ship Intel LLVM bottles. Use a fixed
+  # Homebrew/core revision with Intel binaries, verified by brew's checksums.
+  export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_FROM_API=1
+  export HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1 HOMEBREW_NO_INSTALL_CLEANUP=1
+  core="$(brew --repository)/Library/Taps/homebrew/homebrew-core"
+  revision=f4e8895fa1ab732d885a5950da6b45d0e7bda2d4
+  if [[ ! -d "$core/.git" ]]; then
+    git init -q "$core"
+    git -C "$core" remote add origin https://github.com/Homebrew/homebrew-core.git
+  fi
+  git -C "$core" fetch --no-tags --depth=1 https://github.com/Homebrew/homebrew-core.git "$revision"
+  git -C "$core" checkout -q --detach "$revision"
+  brew install --force-bottle "${packages[@]}"
+else
+  brew install "${packages[@]}"
+fi
 brew install blacktop/tap/ipsw
 export PATH="$(brew --prefix llvm)/bin:$(brew --prefix lld)/bin:$PATH"
 set +u

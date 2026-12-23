@@ -17,7 +17,9 @@ from cache import digest, fingerprint
 
 HFS_KIT = r'userland/hfs-kit(?:-[1-9][0-9]*)?\.bin'
 FIXED = {'inputs/x1slte', 'inputs/tools', 'inputs/toolchain.json', 'userland/hfs-kit.bin', 'jb'}
-REQUIRED = FIXED - {'jb'} | {'fw-fingerprint', 'fw-wifi', 'fw-haptic', 'fw-sound', 'fw-sensors'}
+# S20+ / Ultra builds receive their own UEFI and stock DTBH from y2s-firmware.yml.
+# Keep x1slte inputs optional so a z3s-only hosted build does not need another phone's boot files.
+REQUIRED = FIXED - {'jb', 'inputs/x1slte'} | {'fw-fingerprint', 'fw-wifi', 'fw-haptic', 'fw-sound', 'fw-sensors'}
 MANIFEST = 'hosted-inputs.json'
 
 

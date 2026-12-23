@@ -5,6 +5,8 @@
 #include "live-spi.c"
 #include "s5123-boot.h"
 #include "s5123-live-link.h"
+#include "modem_poll.h"
+#include "carrier.h"
 static int link_requested;
 static int link_delay(uint32_t);
 
@@ -455,17 +457,19 @@ static void rfs_rx(const uint8_t *p,size_t n)
         memmove(rfs_buf,rfs_buf+want,rfs_have-want);rfs_have-=want;
     }
 }
-static void sbd_dump_dl(void)
+static int sbd_dump_dl(void)
 {
     static int said;
+    int activity=0;
     if (!said++) {      /* what the CP sees: g_desc and the ipc0/dm0 descriptors, as written */
         uint8_t g[48];ipc_read(0x800,g,12);
         printf("cellular live DL: g_desc:");for (unsigned k=0;k<12;k++) printf(" %02x",g[k]);printf("\n");
     }
     for (unsigned id=0;id<SBD_N;id++) {
         uint16_t rp,wp;unsigned len=sbd_chs[id].dl_len;
-        if (ipc_load16(sbd_rp(id,1),&rp) || ipc_load16(sbd_wp(id,1),&wp)) return;
+        if (ipc_load16(sbd_rp(id,1),&rp) || ipc_load16(sbd_wp(id,1),&wp)) return activity;
         if (rp>=len || wp>=len) continue;      /* (not a valid index: reported by the rp/wp dump) */
+        if (rp!=wp) activity=1;
         for (unsigned guard=0;rp!=wp && guard<len;guard++) {
             uint32_t n=0;uint8_t b[96];ipc_load(sbd_lenarr[id][1]+4*rp,&n);
             uint8_t big[2100];uint32_t show=sbd_chs[id].dl_size<sizeof(big)?sbd_chs[id].dl_size:sizeof(big);(void)b;(void)n;
@@ -502,7 +506,7 @@ static void sbd_dump_dl(void)
                 printf("%s cellular live DL: IPC <- group %02x index %02x type %02x (mseq %u aseq %u, %u bytes):",
                     ts_ms(),big[8],big[9],big[10],big[6],big[7],show-11);
                 /* SIM APDU answers, UICC auth, IMSI and IMEI stay out of the log (they go to root-only files) */
-                int secret=(big[8]==0x05 && (big[9]==0x06 || big[9]==0x09)) || (big[8]==0x0a && (big[9]==0x02 || big[9]==0x03));
+                int secret=big[8]==0x04 || (big[8]==0x05 && (big[9]==0x06 || big[9]==0x09)) || (big[8]==0x0a && (big[9]==0x02 || big[9]==0x03));
                 if (secret) printf(" <not logged>\n");
                 else {
                 for (unsigned k=11;k<show;k++) printf(" %02x",big[k]);
@@ -525,6 +529,7 @@ static void sbd_dump_dl(void)
         }
     }
     fflush(stdout);
+    return activity;
 }
 
 /* pktproc v2 info (link_rx_pktproc.c pktproc_create, CONFIG_CP_PKTPROC_V2): SHMEM_PKTPROC = cp_rmem_2
@@ -570,25 +575,47 @@ static int pktproc_info(void)
 /* ---- stay mode (--stay): the CP stays up; state for iOS in /var/tmp/redwood-cell/state ---- */
 static int stay_mode;
 static struct {int rssi_dbm,bars,reg_raw,have_rssi;char plmn[8];uint64_t at;} cell;
+static int network_seen(void)
+{
+    size_t n=strlen(cell.plmn);
+    return (n==5 || n==6) && strspn(cell.plmn,"0123456789")==n && strspn(cell.plmn,"0")!=n;
+}
+/* Expose a short startup result to Settings, without any SIM identifiers or logs. */
+static void modem_status(const char *state)
+{
+    const char *path="/var/tmp/redwood-cell/boot-status";
+    if (!state) {unlink(path);return;}
+    mkdir("/var/tmp/redwood-cell",0755);
+    FILE *f=fopen("/var/tmp/redwood-cell/boot-status.tmp","w");
+    if (f) {fputs(state,f);fclose(f);rename("/var/tmp/redwood-cell/boot-status.tmp",path);}
+}
 static int data_is_up(void);
 static void cell_publish(void)
 {
     char tmp[]="/var/tmp/redwood-cell/state.tmp";
     mkdir("/var/tmp/redwood-cell",0755);
     FILE *f=fopen(tmp,"w");if (!f) return;
-    const char *op=strncmp(cell.plmn,"4058",4)==0||strncmp(cell.plmn,"40586",5)==0?"Jio":cell.plmn[0]?cell.plmn:"";
+    const char *op=!strcmp(cell.plmn,"22605")?"DIGI":
+        !strncmp(cell.plmn,"4058",4)?"Jio":cell.plmn;
     /* ios_reg/ios_data: SystemStatusServer's STTelephonyRegistrationStatus (2 = registered, 3 = notRegistered)
      * and STTelephonyDataConnectionType (7 = lteConnection), as its debug-name functions list them */
     fprintf(f,"data_on %d\n",!data_off);
-    fprintf(f,"data_up %d\n",data_is_up());
-    fprintf(f,"bars %d\nmax 4\ndbm %d\noperator %s\nplmn %s\nreg %d\nrat LTE\nios_reg %d\nios_data %d\nupdated %llu\n",
-        cell.bars,cell.rssi_dbm,op,cell.plmn,cell.reg_raw,(cell.plmn[0] && strcmp(cell.plmn,"000000"))?2:3,7,(unsigned long long)time(NULL));
+    fprintf(f,"data_up %d\n",network_seen() && data_is_up());
+    /* SpringBoard parses whitespace-separated key/value pairs. Do not write
+     * empty values, or it will consume the following key as the value. */
+    if (network_seen()) fprintf(f,"operator %s\nplmn %s\n",op,cell.plmn);
+    if (network_seen() && cell.have_rssi) fprintf(f,"dbm %d\n",cell.rssi_dbm);
+    fprintf(f,"sim_identified %d\n",ims.imsi[0]!=0);
+    if (digi_ro_sim(ims.imsi)) fputs("sim_country ro\n",f);
+    fprintf(f,"bars %d\nmax 4\nreg %d\nrat LTE\nios_reg %d\nios_data %d\nupdated %llu\n",
+        network_seen() && cell.have_rssi ? cell.bars : 0,cell.reg_raw,network_seen()?2:3,7,(unsigned long long)time(NULL));
     fclose(f);chmod(tmp,0644);rename(tmp,"/var/tmp/redwood-cell/state");
 }
 /* ---- SMS (IPC group 04, from stock libsec-ril IpcProtocol41Sms): 04 07 NOTI device ready -> answer SET 04 07;
  * 04 02 NOTI incoming {msg_type, type, u16 sim_index, tpid, len} + PDU (SMSC first) -> EXEC 04 06 {msg_type, u16 0, tpid, 0} */
 static void ctl_line(char *l);
 #include "sms-pdu.h"
+#include "sms-inbox.h"
 static void sms_ipc(unsigned i,const uint8_t *d,unsigned n,unsigned type)
 {
     char cmd[64];
@@ -598,12 +625,9 @@ static void sms_ipc(unsigned i,const uint8_t *d,unsigned n,unsigned type)
     unsigned len=d[5];if (6+len>n) len=n-6;
     char from[64]="?",text[1600]="",when[32]="";
     int ok=!sms_decode(d+6,len,from,sizeof(from),text,sizeof(text),when,sizeof(when));
-    printf("cellular: SMS from %s at %s: %s%s\n",from,when,ok?text:"(undecoded PDU)",ok?"":"");fflush(stdout);
-    FILE *f=fopen("/var/root/cell-sms.txt","a");
-    if (f) {fprintf(f,"%llu\t%s\t%s\t",(unsigned long long)time(NULL),from,when);
-        if (ok) {for (char *c=text;*c;c++) fputc(*c=='\n'||*c=='\t'?' ':*c,f);}
-        else {fputs("pdu:",f);for (unsigned k=0;k<len;k++) fprintf(f,"%02x",d[6+k]);}
-        fputc('\n',f);fclose(f);}
+    /* Messages consumes this same inbox for IMS and modem-delivered text. */
+    if (ok && stay_mode) sms_to_inbox(from,d[4],text);
+    printf("cellular: inbound SMS %s\n",ok?"decoded":"unsupported");fflush(stdout);
     snprintf(cmd,sizeof(cmd),"fmt 04 06 01 %02x 00 00 %02x 00",d[0],d[4]);ctl_line(cmd);
 }
 static void cell_ipc(const uint8_t *m,unsigned len)
@@ -612,16 +636,27 @@ static void cell_ipc(const uint8_t *m,unsigned len)
     unsigned g=m[8],i=m[9];const uint8_t *d=m+11;unsigned n=len-11;int changed=0;
     if (g==0x07 && i==0x06 && n>=1) {               /* DISP_RSSI_INFO: first byte = -dBm */
         int dbm=-(int)d[0],bars=dbm>=-90?4:dbm>=-100?3:dbm>=-108?2:dbm>=-115?1:0;
-        if (!cell.have_rssi || dbm!=cell.rssi_dbm) {cell.rssi_dbm=dbm;cell.bars=bars;cell.have_rssi=1;changed=1;}
+        if (!d[0] || d[0]==0xff) {
+            if (cell.have_rssi) {cell.have_rssi=0;cell.bars=0;changed=1;}
+        } else if (!cell.have_rssi || dbm!=cell.rssi_dbm) {cell.rssi_dbm=dbm;cell.bars=bars;cell.have_rssi=1;changed=1;}
     }
-    if (g==0x08 && i==0x03 && n>=9) {               /* NET_CURRENT_PLMN: "...!" then 6 digits */
-        char p[8]={0};for (unsigned k=0;k<6 && 3+k<n;k++) p[k]=(char)d[3+k];
-        if (p[0]>='0' && p[0]<='9' && strcmp(p,cell.plmn)) {strcpy(cell.plmn,p);changed=1;}
+    if (g==0x08 && i==0x03 && n>=8) { /* NET_CURRENT_PLMN: 3 prefix bytes, MCC + 2 or 3 digits */
+        char p[8]={0};size_t k=0;
+        while (k<6 && 3+k<n && d[3+k]>='0' && d[3+k]<='9') {p[k]=(char)d[3+k];k++;}
+        /* A two-digit MNC may be followed by a filler byte. Never include it in the label. */
+        if (k<5 || strspn(p,"0")==k) p[0]=0;
+        if (strcmp(p,cell.plmn)) {
+            strcpy(cell.plmn,p);changed=1;
+            if (!network_seen()) {cell.have_rssi=0;cell.bars=0;}
+        }
     }
     if (g==0x08 && i==0x05 && n>=2) {if (cell.reg_raw!=d[1]) {cell.reg_raw=d[1];changed=1;}}
     if (g==0x04) sms_ipc(i,d,n,m[10]);
     if (g==0x0a && i==0x03 && m[10]==2 && n>=2 && d[0]==1 && d[1]<20 && 2u+d[1]<=n) {memcpy(ims.imei,d+2,d[1]);ims.imei[d[1]]=0;ims_write();}
-    if (g==0x0a && i==0x02 && m[10]==2 && n>=1 && d[0]<16 && 1u+d[0]<=n) {memcpy(ims.imsi,d+1,d[0]);ims.imsi[d[0]]=0;ims_write();}
+    if (g==0x0a && i==0x02 && m[10]==2 && n>=1 && d[0]>=6 && d[0]<16 && 1u+d[0]<=n) {
+        char id[16]={0};memcpy(id,d+1,d[0]);
+        if (strspn(id,"0123456789")==d[0]) {memcpy(ims.imsi,id,sizeof(id));ims_write();changed=1;}
+    }
     if (g==0x05 && i==0x06) {
         FILE *f=fopen("/var/tmp/redwood-cell/apdu.tmp","w");
         if (f) {fchmod(fileno(f),0600);for (unsigned k=0;k<n;k++) fprintf(f,"%02x",d[k]);fputc('\n',f);fclose(f);rename("/var/tmp/redwood-cell/apdu.tmp","/var/tmp/redwood-cell/apdu");}
@@ -641,7 +676,7 @@ static void cell_ipc(const uint8_t *m,unsigned len)
 
 /* ---- packets (A, 2026-11-13): data call cid 2 = rmnet1 = PS ch 11. DL through the packet processor's
  * descriptors (rear_ptr written by the CP), UL as raw IP in the multipdp SBD ring (id 9), buff_len|ch<<16 ---- */
-static struct {int up;uint8_t ip6[16],dns6[16];unsigned mtu;} pdn;
+static struct {int attached,up;uint8_t ip6[16],dns6[16];unsigned mtu;} pdn;
 static unsigned ul_ch=11,ul_ring=8;     /* QoS high-priority multipdp ring carries UL (ring 9 is consumed but not sent) */
 static unsigned pp_done;
 static uint64_t pp_rx,pp_tx;
@@ -667,14 +702,17 @@ static void pdn_ipconfig(const uint8_t *d,unsigned n)
     if (n>=0x53 && d[0]==IMS_CID) {
         memcpy(ims.ip6,d+0x23,16);ims.npcscf=0;
         for (int k=0;k<2;k++) {static const uint8_t z[16];if (memcmp(d+0x33+16*k,z,16)) memcpy(ims.pcscf[ims.npcscf++],d+0x33+16*k,16);}
-        ims.up=1;printf("cellular: IMS PDN up, %d P-CSCF\n",ims.npcscf);fflush(stdout);ims_write();
+        static const uint8_t zero[16];
+        ims.up=memcmp(ims.ip6,zero,16)!=0;
+        printf("cellular: IMS PDN IPv6 %s, %d P-CSCF\n",ims.up?"ready":"unavailable",ims.npcscf);fflush(stdout);ims_write();
     }
-    if (n>=1 && d[0]!=2) {   /* other PDNs (IMS on cid 3): dump everything, P-CSCF is in here somewhere */
-        printf("cellular: PDN cid %u ipconfig (%u bytes):",d[0],n);for (unsigned k=0;k<n;k++) printf("%s%02x",k%32?" ":"\n  ",d[k]);printf("\n");
-        for (unsigned k=0;k+16<=n;k++) if (d[k]==0x24 && d[k+1]==0x05) {char t[64];inet_ntop(AF_INET6,d+k,t,sizeof(t));printf("cellular: cid %u IPv6-looking field at 0x%x: %s\n",d[0],k,t);}
+    if (n<0x9a || d[0]!=2) return;
+    pdn.attached=1;
+    static const uint8_t zero[16];
+    if (!memcmp(d+0x23,zero,16)) {
+        printf("cellular: data PDN has no IPv6 address; skipping IPv6 default route\n");
         fflush(stdout);return;
     }
-    if (n<0x9a) return;
     memcpy(pdn.ip6,d+0x23,16);memcpy(pdn.dns6,d+0x63,16);pdn.mtu=d[0x98]|(d[0x99]<<8);pdn.up=1;
     printf("cellular: data PDN cid 2 up: IPv6 %02x%02x:%02x%02x:..., DNS %02x%02x:%02x%02x:..., MTU %u\n",
         pdn.ip6[0],pdn.ip6[1],pdn.ip6[2],pdn.ip6[3],pdn.dns6[0],pdn.dns6[1],pdn.dns6[2],pdn.dns6[3],pdn.mtu);fflush(stdout);
@@ -855,12 +893,16 @@ static int tun_open(const uint8_t ip6[16],unsigned mtu,char *utun_name,int autoc
     if (ioctl(fd,CTLIOCGINFO,&ci)<0) {perror("cellular: CTLIOCGINFO");close(fd);return -1;}
     struct sockaddr_ctl sc;memset(&sc,0,sizeof(sc));sc.sc_len=sizeof(sc);sc.sc_family=AF_SYSTEM;sc.ss_sysaddr=AF_SYS_CONTROL;sc.sc_id=ci.ctl_id;sc.sc_unit=0;
     if (connect(fd,(struct sockaddr *)&sc,sizeof(sc))<0) {perror("cellular: utun connect");close(fd);return -1;}
-    socklen_t nl=sizeof(utun_name);getsockopt(fd,SYSPROTO_CONTROL,UTUN_OPT_IFNAME,utun_name,&nl);
-    fcntl(fd,F_SETFL,O_NONBLOCK);
+    socklen_t nl=IFNAMSIZ;
+    memset(utun_name,0,IFNAMSIZ);
+    if (getsockopt(fd,SYSPROTO_CONTROL,UTUN_OPT_IFNAME,utun_name,&nl)<0 ||
+        !utun_name[0] || !memchr(utun_name,0,IFNAMSIZ) ||
+        fcntl(fd,F_SETFL,O_NONBLOCK)<0) {close(fd);return -1;}
     /* (A, 2026-11-19) close-on-exec: the IMS client (posix_spawn) and the exec restart inherited the tunnel, so an old
      * utun outlived the service with the default route on it (no data after a restart until a reboot) */
-    fcntl(fd,F_SETFD,FD_CLOEXEC);
+    if (fcntl(fd,F_SETFD,FD_CLOEXEC)<0) {close(fd);return -1;}
     int s6=socket(AF_INET6,SOCK_DGRAM,0);
+    if (s6<0) {close(fd);return -1;}
     struct rw_in6_aliasreq ar;memset(&ar,0,sizeof(ar));strlcpy(ar.ifra_name,utun_name,IFNAMSIZ);
     ar.ifra_addr.sin6_len=sizeof(struct sockaddr_in6);ar.ifra_addr.sin6_family=AF_INET6;memcpy(&ar.ifra_addr.sin6_addr,ip6,16);
     ar.ifra_prefixmask.sin6_len=sizeof(struct sockaddr_in6);ar.ifra_prefixmask.sin6_family=AF_INET6;memset(&ar.ifra_prefixmask.sin6_addr,0xff,8);
@@ -868,7 +910,7 @@ static int tun_open(const uint8_t ip6[16],unsigned mtu,char *utun_name,int autoc
     /* (A, 2026-11-19) the data PDN's address as autoconf (IN6_IFF_AUTOCONF): its /64 prefix is then autonomous, which
      * iOS's CLAT46 needs (in6ctl_clat46start) for IPv4 over IPv6-only Jio, for apps and the hotspot */
     if (autoconf) ar.ifra_flags=0x40;
-    if (ioctl(s6,RW_SIOCAIFADDR_IN6,&ar)<0) perror("cellular: SIOCAIFADDR_IN6");
+    if (ioctl(s6,RW_SIOCAIFADDR_IN6,&ar)<0) {perror("cellular: SIOCAIFADDR_IN6");close(s6);close(fd);return -1;}
     struct ifreq ifr;memset(&ifr,0,sizeof(ifr));strlcpy(ifr.ifr_name,utun_name,IFNAMSIZ);ifr.ifr_mtu=(int)(mtu?mtu:1500);
     if (ioctl(s6,SIOCSIFMTU,&ifr)<0) perror("cellular: SIOCSIFMTU");
     memset(&ifr,0,sizeof(ifr));strlcpy(ifr.ifr_name,utun_name,IFNAMSIZ);
@@ -878,8 +920,10 @@ static int tun_open(const uint8_t ip6[16],unsigned mtu,char *utun_name,int autoc
 }
 static void utun_up(void)
 {
-    if (utun_fd>=0 || !pdn.up) return;
-    int fd=tun_open(pdn.ip6,pdn.mtu,utun_name,1);if (fd<0) return;
+    static uint64_t retry_at;
+    if (utun_fd>=0 || !pdn.up || now_us(NULL)<retry_at) return;
+    int fd=tun_open(pdn.ip6,pdn.mtu,utun_name,1);
+    if (fd<0) {retry_at=now_us(NULL)+5000000ull;return;}
     /* IPv6 default route through the interface (fails harmlessly if Wi-Fi already holds one) */
     int rs=socket(PF_ROUTE,SOCK_RAW,0);
     if (rs>=0) {
@@ -922,8 +966,10 @@ static void tun_route6(const char *ifn,const uint8_t *dst,int host)
 }
 static void ims_up(void)
 {
-    if (ims_fd>=0 || !ims.up) return;
-    ims_fd=tun_open(ims.ip6,1500,ims_name,0);if (ims_fd<0) return;
+    static uint64_t retry_at;
+    if (ims_fd>=0 || !ims.up || now_us(NULL)<retry_at) return;
+    ims_fd=tun_open(ims.ip6,1500,ims_name,0);
+    if (ims_fd<0) {retry_at=now_us(NULL)+5000000ull;return;}
     for (int k=0;k<ims.npcscf;k++) tun_route6(ims_name,ims.pcscf[k],1);
     printf("cellular: IMS %s up (cid %d, ch %d, %d P-CSCF)\n",ims_name,IMS_CID,IMS_CH,ims.npcscf);fflush(stdout);ims_write();
 }
@@ -1012,19 +1058,19 @@ static void ctl_line(char *l)
     } else if (!strncmp(l,"data",4) && data_off) {
         data_off=0;unlink("/var/root/cell-nodata");cell_publish();
         printf("cellular: mobile data on\n");fflush(stdout);
-        if (!pdn.up) ctl_line((char[]){"data"});   /* PDN still up: utun_up() follows in the main loop */
+        if (!pdn.attached) ctl_line((char[]){"data"});   /* PDN still up: utun_up() follows in the main loop */
     } else if (!strncmp(l,"data",4)) {
-        /* (B, 2026-11-20) the carrier's data APN: "data <apn>" on the pipe, else /var/root/cell-apn (one line: other
-         * carriers and regions, docs/devices/x1slte/cellular/provisioning.md), else Jio's */
+        /* Manual command and file overrides take priority over the SIM's home profile. */
         static char apn_file[100];
         if (!apn_file[0]) {FILE *af=fopen("/var/root/cell-apn","r");if (af) {if (fscanf(af,"%99s",apn_file)!=1) apn_file[0]=0;fclose(af);}}
-        const char *apn=l[4]==' '?l+5:apn_file[0]?apn_file:"jionet";char cmd[1400],hex[1100];size_t al=strlen(apn);if (al>99) return;
+        const char *apn=l[4]==' '?l+5:apn_file[0]?apn_file:digi_ro_sim(ims.imsi)?"internet":"jionet";
+        char cmd[1400],hex[1100];size_t al=strlen(apn);if (!al || al>99) return;
         uint8_t d[330];
         memset(d,0,sizeof(d));d[0]=1;d[1]=1;d[2]=6;memcpy(d+3,apn,al);d[0x148]=6;HEXOF(d,330);snprintf(cmd,sizeof(cmd),"fmt 0d 14 03 %s",hex);ctl_line(cmd);
         ctl_line("fmt 0d 03 03 010000");
         memset(d,0,sizeof(d));d[0]=1;d[1]=2;d[2]=6;memcpy(d+3,apn,al);HEXOF(d,142);snprintf(cmd,sizeof(cmd),"fmt 0d 01 03 %s",hex);ctl_line(cmd);
         memset(d,0,sizeof(d));d[0]=1;d[1]=2;HEXOF(d,241);snprintf(cmd,sizeof(cmd),"fmt 0d 04 03 %s",hex);ctl_line(cmd);
-        printf("cellular: data call requested on APN %s\n",apn);fflush(stdout);
+        printf("cellular: data call requested\n");fflush(stdout);
     } else if (!strncmp(l,"uldebug",7)) {
         ul_debug=40;
     } else if (!strncmp(l,"dm",2)) {
@@ -1102,6 +1148,8 @@ static int online_handshake(unsigned seconds)
     uint32_t last=0xffffffff,lastu=0xffffffff,msi=0,lastmsi=0xffffffff;int online=0;
     uint64_t deadline=now_us(NULL)+(uint64_t)seconds*1000000;
     while (now_us(NULL)<deadline && !stopped) {
+        int poll_activity=0;
+        uint64_t pp_rx_before=pp_rx,pp_tx_before=pp_tx,ims_voice_before=ims_dl_sbd;
         uint32_t m=0,u=0,in=0;
         if (ipc_load(0x404,&m) || ipc_load(0x40c,&u)) return -1;
         read_word(0x13800830,&msi);inputs(&in);
@@ -1121,6 +1169,7 @@ static int online_handshake(unsigned seconds)
                     phase("CP: PHONE_START -> IPC link (magic AA, queues zero) and INIT_END");
                     for (uint32_t o=8;o<0x28;o+=4) ipc_store(o,0);
                     ipc_store(4,1);ipc_store(0,0xaa);ap2cp(0x02);online=1;unsetenv("REDWOOD_CELL_TRY");setpriority(PRIO_PROCESS,0,0);   /* boot priority no longer needed */
+                    if (stay_mode) modem_status(NULL);
                 }
                 else if (cmd==0x07 || cmd==0x09) phase("CP: CRASH");
             }
@@ -1133,9 +1182,25 @@ static int online_handshake(unsigned seconds)
                 if (airplane_on()) {printf("cellular: airplane mode on: modem off\n");fflush(stdout);unlink("/var/tmp/redwood-cell/state");stopped=1;}
             }
         }
-        if (online && stay_mode && pdn.up) {if (!data_off) utun_up();pp_poll();utun_poll();}
-        if (online && stay_mode && ims.up) {ims_up();ims_poll();}
-        if (online && stay_mode && ims_fd>=0) {
+        if (online && stay_mode) {
+            /* The SIM identity is needed BEFORE selecting the data APN. Query it
+             * independently of Internet/IMS success and bound the retries. */
+            static uint64_t identity_at;static unsigned identity_tries;
+            uint64_t now=now_us(NULL);
+            if ((!ims.imsi[0] || !ims.imei[0]) && identity_tries<8 && now>=identity_at) {
+                identity_at=now+8000000ull;identity_tries++;
+                if (!ims.imsi[0]) ctl_line((char[]){"fmt 0a 02 02"});
+                if (!ims.imei[0]) ctl_line((char[]){"fmt 0a 03 02 01"});
+            }
+            if (pdn.up && !data_off) utun_up();
+            if (ims.up) ims_up();
+            /* IMS uses its own bearer. Its packets must still be drained if
+             * cellular data is disabled or the Internet APN is IPv4-only. */
+            if (pdn.up || ims.up) pp_poll();
+            if (pdn.up && !data_off) utun_poll();
+            if (ims.up) ims_poll();
+        }
+        if (online && stay_mode && ims_fd>=0 && ims.npcscf && ims.imsi[0] && ims.imei[0]) {
             /* the VoLTE/SMS client (redwood-ims, /var/root): started once IMS is up, started again when it leaves
              * (fresh registration every ~110 min, or a lost connection), at most every 30 s. /var/root/cell-noimsclient: never */
             static pid_t ims_pid;static uint64_t ims_spawned,ims_gap=30000000ull;struct stat st2;
@@ -1157,8 +1222,11 @@ static int online_handshake(unsigned seconds)
                     else unlink("/var/tmp/redwood-cell/ims.pid");
                 } else if (other>1) unlink("/var/tmp/redwood-cell/ims.pid");
                 if (other==-1) goto ims_done;
+                if (access("/var/root/redwood-ims",X_OK) || !stat("/var/root/cell-noimsclient",&st2)) {
+                    ims_spawned=now_us(NULL);goto ims_done;
+                }
             }
-            if (!ims_pid && now_us(NULL)-ims_spawned>ims_gap && !stat("/var/root/redwood-ims",&st2) && stat("/var/root/cell-noimsclient",&st2)) {
+            if (!ims_pid && now_us(NULL)-ims_spawned>ims_gap) {
                 posix_spawn_file_actions_t fa;posix_spawn_file_actions_init(&fa);
                 posix_spawn_file_actions_addopen(&fa,1,"/var/tmp/redwood-ims.log",O_WRONLY|O_CREAT|O_APPEND,0600);
                 posix_spawn_file_actions_adddup2(&fa,1,2);posix_spawn_file_actions_addopen(&fa,0,"/dev/null",O_RDONLY,0);
@@ -1175,19 +1243,38 @@ static int online_handshake(unsigned seconds)
              * reports) until restarted; registered within 2 minutes of coming online, or a clean restart */
             static uint64_t online_at;uint64_t now=now_us(NULL);
             if (!online_at) online_at=now;
-            int registered=cell.plmn[0] && strcmp(cell.plmn,"000000");
+            int registered=network_seen();
             if (registered) online_at=~0ull>>1;        /* registered once: this watchdog is done */
             else if (online_at!=(~0ull>>1) && now-online_at>75000000ull) {
-                printf("cellular: watchdog: not registered 75 s after the modem came up; restarting the modem\n");fflush(stdout);
-                restart_wanted=1;stopped=1;
+                static const char marker_path[]="/var/tmp/redwood-cell/watchdog-restart";
+                struct stat ws;
+                int has_last_restart=stat(marker_path,&ws)==0;
+                time_t wall_now=time(NULL),last_restart=has_last_restart?ws.st_mtime:0;
+                if (!cellular_watchdog_restart_allowed(has_last_restart,(long)wall_now,(long)last_restart)) {
+                    printf("cellular: watchdog: still unregistered, but a modem reset was already made within 15 min; leaving it up\n");fflush(stdout);
+                    online_at=~0ull>>1;
+                } else {
+                    static const char marker[]="registration restart\n";
+                    mkdir("/var/tmp/redwood-cell",0755);
+                    int fd=open(marker_path,O_WRONLY|O_CREAT|O_TRUNC,0644);
+                    if (fd<0 || write(fd,marker,sizeof(marker)-1)!=(ssize_t)(sizeof(marker)-1)) {
+                        if (fd>=0) close(fd);
+                        printf("cellular: watchdog: could not record retry cooldown; automatic restart skipped\n");fflush(stdout);
+                        online_at=~0ull>>1;
+                    } else {
+                        close(fd);
+                        printf("cellular: watchdog: not registered 75 s after modem startup; restarting (15 min cooldown)\n");fflush(stdout);
+                        restart_wanted=1;stopped=1;
+                    }
+                }
             }
         }
         if (online && stay_mode && pdn.up && !data_off && utun_fd>=0) {
             /* downlink watchdog: the CP has been seen to stop delivering anything (ring idle, control IPC fine).
              * Traffic going out and nothing back for 60 s -> ping the PDN's DNS; still nothing 20 s later -> restart */
-            static uint64_t last_rx,last_tx,probe;static uint64_t prev_rx,prev_tx,rx_at_probe;uint64_t now=now_us(NULL);
+            static uint64_t last_rx,last_tx,probe;static uint64_t prev_rx,prev_tx,rx_at_probe;static int restart_blocked;uint64_t now=now_us(NULL);
             if (!last_rx) last_rx=now;
-            if (pp_rx!=prev_rx) {prev_rx=pp_rx;last_rx=now;probe=0;}
+            if (pp_rx!=prev_rx) {prev_rx=pp_rx;last_rx=now;probe=0;restart_blocked=0;}
             if (pp_tx!=prev_tx) {prev_tx=pp_tx;last_tx=now;}
             {   /* health, once a minute, with the wall clock: enough to line a stall up with signal and the ring */
                 static uint64_t said;
@@ -1198,38 +1285,58 @@ static int online_handshake(unsigned seconds)
                         tm.tm_hour,tm.tm_min,tm.tm_sec,(unsigned long long)pp_rx,(unsigned long long)pp_tx,pp_last_rear,pp_done,pp_fore,
                         cell.rssi_dbm,cell.bars,ims.up?"up":"down",ims_dl_n,ims_dl_sbd);fflush(stdout);}
             }
-            if (!probe && last_tx>last_rx && now-last_rx>60000000ull) {
+            if (!restart_blocked && !probe && last_tx>last_rx && now-last_rx>60000000ull) {
                 char d[64];inet_ntop(AF_INET6,pdn.dns6,d,sizeof(d));
                 printf("cellular: watchdog: nothing received for %llu s while sending; pinging %s\n",(unsigned long long)((now-last_rx)/1000000),d);fflush(stdout);
                 ping6(d);probe=now;rx_at_probe=pp_rx;
             }
-            if (probe && now-probe>20000000ull && pp_rx==rx_at_probe) {
+            if (!restart_blocked && probe && now-probe>20000000ull && pp_rx==rx_at_probe) {
                 /* pp_rx counts every downlink packet, IMS included: silent means nothing at all came back. The internet
                  * can be blocked while the modem is fine (an expired data pack): at most one restart per 15 minutes */
-                struct stat ws;time_t last=stat("/var/tmp/redwood-cell/watchdog-restart",&ws)?0:ws.st_mtime;
-                if (time(NULL)-last<900) {
+                struct stat ws;int has_last_restart=stat("/var/tmp/redwood-cell/watchdog-restart",&ws)==0;
+                time_t last=has_last_restart?ws.st_mtime:0;
+                if (!cellular_watchdog_restart_allowed(has_last_restart,(long)time(NULL),(long)last)) {
                     if (probe!=1) {printf("cellular: watchdog: downlink silent, but a restart was made less than 15 min ago; waiting\n");fflush(stdout);}
                     probe=1;
                 } else {
-                    printf("cellular: watchdog: downlink silent, restarting the modem\n");fflush(stdout);
-                    close(open("/var/tmp/redwood-cell/watchdog-restart",O_CREAT|O_WRONLY|O_TRUNC,0644));utimes("/var/tmp/redwood-cell/watchdog-restart",NULL);
-                    restart_wanted=1;stopped=1;
+                    static const char marker[]="downlink restart\n";
+                    int fd=open("/var/tmp/redwood-cell/watchdog-restart",O_WRONLY|O_CREAT|O_TRUNC,0644);
+                    int opened=fd>=0;
+                    ssize_t bytes=opened?write(fd,marker,sizeof(marker)-1):-1;
+                    int written=bytes==(ssize_t)(sizeof(marker)-1);
+                    int synced=written && fsync(fd)==0;
+                    int closed=opened && close(fd)==0;
+                    if (!cellular_watchdog_marker_ready(opened,written,synced,closed)) {
+                        printf("cellular: watchdog: could not record restart cooldown; automatic restart skipped\n");fflush(stdout);
+                        restart_blocked=1;probe=0;
+                    } else {
+                        printf("cellular: watchdog: downlink silent, restarting the modem\n");fflush(stdout);
+                        restart_wanted=1;stopped=1;
+                    }
                 }
             }
         }
-        if (online && stay_mode && pdn.up && !ims.up && ims.tries<6 && now_us(NULL)-ims.tried>20000000ull) {
+        if (online && stay_mode && !stopped && (pdn.up || (network_seen() && digi_ro_sim(ims.imsi))) &&
+            !ims.up && ims.tries<6 && now_us(NULL)-ims.tried>20000000ull) {
             struct stat ni;
-            if (stat("/var/root/cell-noims",&ni)) {ims.tried=now_us(NULL);ims.tries++;printf("cellular: IMS PDN, try %d\n",ims.tries);fflush(stdout);ctl_line((char[]){"ims"});}
+            ims.tried=now_us(NULL);
+            if (stat("/var/root/cell-noims",&ni) && errno==ENOENT) {
+                ims.tries++;printf("cellular: IMS PDN, try %d\n",ims.tries);fflush(stdout);ctl_line((char[]){"ims"});
+            }
         }
-        if (online && stay_mode && !data_off && !pdn.up && cell.plmn[0] && strcmp(cell.plmn,"000000")) {
+        if (online && stay_mode && !stopped && !data_off && !pdn.attached && network_seen()) {
             static uint64_t tried;static unsigned tries;struct stat nd;
-            if (tries<12 && now_us(NULL)-tried>8000000ull && stat("/var/root/cell-nodata",&nd)) {
-                tried=now_us(NULL);tries++;printf("cellular: automatic data call, try %u\n",tries);fflush(stdout);ctl_line((char[]){"data"});
+            if (tries<12 && now_us(NULL)-tried>8000000ull &&
+                (ims.imsi[0] || strncmp(cell.plmn,"22605",5) || !access("/var/root/cell-apn",R_OK))) {
+                tried=now_us(NULL);
+                if (stat("/var/root/cell-nodata",&nd) && errno==ENOENT) {
+                    tries++;printf("cellular: automatic data call, try %u\n",tries);fflush(stdout);ctl_line((char[]){"data"});
+                }
             }
         }
         if (online && stay_mode) {      /* heartbeat: SpringBoard treats a state older than two minutes as no modem */
             static uint64_t beat;
-            if (now_us(NULL)-beat>20000000ull) {beat=now_us(NULL);if (cell.plmn[0] || cell.have_rssi) cell_publish();}
+            if (!beat || now_us(NULL)-beat>20000000ull) {beat=now_us(NULL);cell_publish();}
         }
         if (online) {
             static int asked;static uint64_t shown;
@@ -1262,7 +1369,7 @@ static int online_handshake(unsigned seconds)
                     printf("\n");fflush(stdout);
                 }
             }
-            sbd_dump_dl();
+            poll_activity=sbd_dump_dl();
             if (!asked && (stay_mode || now_us(NULL)+35000000ull<deadline)) {
                 /* Samsung IPC on umts_ipc0 (ch 235, SBD id 1): IPC_MISC_ME_VERSION GET (0a 01, type 02), data ff */
                 uint8_t f[16]={0xf8,235,0,0, 8,0, 1,0, 0x0a,0x01,0x02, 0xff};
@@ -1295,7 +1402,8 @@ static int online_handshake(unsigned seconds)
                 fmt_dump();
             }
         }
-        usleep(1000);
+        if (pp_rx!=pp_rx_before || pp_tx!=pp_tx_before || ims_dl_sbd!=ims_voice_before) poll_activity=1;
+        usleep(cellular_poll_delay_us(stay_mode,online,poll_activity));
     }
     {
         uint8_t r[0x800];
@@ -1540,7 +1648,7 @@ int main(int argc,char **argv)
     if (argc==8 && !strcmp(argv[7],"--stay")) {
         char args[1024]="";size_t al=sizeof(args)-1;
         if (!sysctlbyname("kern.bootargs",args,&al,NULL,0) && strstr(args,"cellular=0")) {puts("cellular=0: modem left off");return 0;}
-        if (airplane_on()) {unlink("/var/tmp/redwood-cell/state");puts("cellular: airplane mode on: modem left off");return 0;}
+        if (airplane_on()) {unlink("/var/tmp/redwood-cell/state");modem_status("Off");puts("cellular: airplane mode on: modem left off");return 0;}
         stay_mode=1;{struct stat nd;data_off=!stat("/var/root/cell-nodata",&nd);}argc=7;
         {   /* (A, 2026-11-14) the call screen's app: LaunchServices forgets /var/jb's apps at every boot, and CallKit
              * refuses a provider whose app it cannot find ("bundleIdentifier: (null)"): register it again, in the background */
@@ -1554,6 +1662,7 @@ int main(int argc,char **argv)
             argv[0]="/var/root/redwood-cellulard";execv(argv[0],argv);
         }
         unlink("/var/tmp/redwood-cell/state");    /* (/var/tmp survives a restart: no stale bars before the modem is up) */
+        modem_status("Starting");
         unlink("/var/tmp/redwood-cell/ims-registered");   /* VoLTE status for Settings: redwood-ims sets it again */
         /* right after boot the phone is busy and the SPI BOOT's byte PIO can starve (the CP's ROM times out).
          * Instead of waiting minutes for calm: the boot runs at top priority (dropped again once the CP is up),
@@ -1572,22 +1681,39 @@ int main(int argc,char **argv)
         static const char *need[]={"cell-boot.bin","cell-boot.info","cell-toc.bin","cell-plan.txt","cell-radio.img","cell-nv.bin"};
         int missing=0;struct stat st;char p[64];
         for (unsigned i=0;i<sizeof(need)/sizeof(need[0]);i++) {snprintf(p,sizeof(p),"/var/root/%s",need[i]);if (stat(p,&st) || !st.st_size) missing=1;}
-        if (missing && !access("/redwood/bin/cell-provision",X_OK)) {
+        if (missing) {
             pid_t pid;int status=0;char *cargv[]={"cell-provision",NULL};
-            printf("cellular: modem files missing: cell-provision makes them from RADIO and EFS (read-only)\n");fflush(stdout);
-            if (!posix_spawn(&pid,"/redwood/bin/cell-provision",NULL,NULL,cargv,environ)) waitpid(pid,&status,0);
-            printf("cellular: cell-provision exit %d\n",WIFEXITED(status)?WEXITSTATUS(status):-1);fflush(stdout);
+            printf("cellular: checking modem files from RADIO and EFS (read-only)\n");fflush(stdout);
+            int err=posix_spawn(&pid,"/redwood/bin/cell-provision",NULL,NULL,cargv,environ);
+            pid_t child=-1;
+            if (!err) do {child=waitpid(pid,&status,0);} while (child<0 && errno==EINTR);
+            if (err || child!=pid || !WIFEXITED(status) || WEXITSTATUS(status)) {
+                modem_status("Provisioning failed");
+                fprintf(stderr,"cellular: could not prepare firmware or calibration; leaving modem off\n");
+                return 1;
+            }
         }
+        modem_status("Checking firmware");
     }
     if (argc==7) {if (strcmp(argv[4],"--download-all")) return 2;link_requested=1;download_toc=argv[5];download_plan=argv[6];}
     uint8_t image[131073],info[25];size_t length,info_length;uint32_t fields[5];
     if (read_file(argv[2],image,sizeof(image),&length) || read_file(argv[3],info,sizeof(info),&info_length) ||
-        info_length!=24 || memcmp(info,"S512",4)) return 2;
+        info_length!=24 || memcmp(info,"S512",4)) {
+        if (stay_mode) modem_status("Firmware unavailable");
+        return 2;
+    }
     memcpy(fields,info+4,sizeof(fields));
-    if (fields[0]!=1 || fields[1]!=length || fields[3]!=0x40000000 || fields[4]!=1) return 2;
+    if (fields[0]!=1 || fields[1]!=length || fields[3]!=0x40000000 || fields[4]!=1) {
+        if (stay_mode) modem_status("Firmware mismatch");
+        return 2;
+    }
     signal(SIGINT,stop_signal);signal(SIGTERM,stop_signal);signal(SIGHUP,stop_signal);if (stay_mode) signal(SIGHUP,SIG_IGN);
     char response[8192];
-    if (request("spi8.rx 0",response) || strcmp(response,"spi8: invalid byte count/hex\n")) return 1;
+    if (request("spi8.rx 0",response) || strcmp(response,"spi8: invalid byte count/hex\n")) {
+        if (stay_mode) modem_status("SPI unavailable");
+        return 1;
+    }
+    if (stay_mode) modem_status("Booting modem");
     struct modem m={0};struct s5123_boot_result result={0};
     struct s5123_boot_ops ops={&m,ready,prepare,output,delay,route,send_boot,park,restore,quiescent};
     int error=s5123_boot_once(&ops,&result,image,length,fields[2]);
@@ -1614,6 +1740,10 @@ int main(int argc,char **argv)
             sleep(15);execv(saved_argv[0],saved_argv);
         }
         printf("cellular: the modem did not come up in 3 tries: left off (airplane mode off/on tries again)\n");fflush(stdout);
+    }
+    if (stay_mode) {
+        unlink("/var/tmp/redwood-cell/state");
+        modem_status(stopped?"Off":"Modem boot failed");
     }
     return result.attempted && result.cleanup_safe ? (error?1:0):2;
 }

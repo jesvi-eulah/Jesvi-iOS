@@ -56,14 +56,21 @@ static void store_specifiers(id controller, NSArray *items)
  * change). Fresh = updated within two minutes, as the status bar uses it. */
 static NSDictionary *cell_state(BOOL *fresh)
 {
-    NSString *s = [NSString stringWithContentsOfFile:@"/var/tmp/redwood-cell/state" encoding:NSUTF8StringEncoding error:nil];
+    NSString *s = [NSString stringWithContentsOfFile:@"/var/tmp/redwood-cell/state" encoding:NSUTF8StringEncoding error:NULL];
     NSMutableDictionary *d = [NSMutableDictionary dictionary];
     for (NSString *line in [s componentsSeparatedByString:@"\n"]) {
         NSRange r = [line rangeOfString:@" "];
         if (r.location != NSNotFound) d[[line substringToIndex:r.location]] = [line substringFromIndex:r.location + 1];
     }
     long updated = [d[@"updated"] longLongValue];
-    if (fresh) *fresh = updated && time(NULL) - updated < 120;
+    BOOL live = updated > 0 && time(NULL) >= updated && time(NULL) - updated < 120;
+    if (fresh) *fresh = live;
+    if (!live) {
+        [d removeAllObjects];
+        NSString *status = [NSString stringWithContentsOfFile:@"/var/tmp/redwood-cell/boot-status"
+                                                   encoding:NSUTF8StringEncoding error:NULL];
+        if (status.length) d[@"boot_status"] = status;
+    }
     return d;
 }
 
@@ -103,8 +110,8 @@ static NSString *page_signature(NSDictionary *st)
     last = page_signature(st);
 
     PSSpecifier *top = [PSSpecifier preferenceSpecifierNamed:nil target:nil set:NULL get:NULL detail:Nil cell:0 edit:Nil];
-    [top setProperty:fresh ? @"Mobile data uses the S20's own modem (LTE). Turning it off keeps the signal but stops internet over cellular."
-                           : @"The modem is starting or off. Settings here apply as soon as it is up."
+    [top setProperty:fresh ? @"Cellular Data controls mobile internet. Calls use a separate VoLTE connection."
+                           : (st[@"boot_status"] ?: @"Waiting for a response from the modem.")
               forKey:@"footerText"];
     PSSpecifier *data = [PSSpecifier preferenceSpecifierNamed:@"Cellular Data" target:self
         set:@selector(setCellularData:specifier:) get:@selector(cellularData:) detail:Nil cell:6 edit:Nil];
@@ -113,7 +120,8 @@ static NSString *page_signature(NSDictionary *st)
     PSSpecifier *netg = [PSSpecifier preferenceSpecifierNamed:@"NETWORK" target:nil set:NULL get:NULL detail:Nil cell:0 edit:Nil];
     PSSpecifier *simg = [PSSpecifier preferenceSpecifierNamed:@"SIM" target:nil set:NULL get:NULL detail:Nil cell:0 edit:Nil];
     PSSpecifier *svcg = [PSSpecifier preferenceSpecifierNamed:@"SERVICES" target:nil set:NULL get:NULL detail:Nil cell:0 edit:Nil];
-    [svcg setProperty:@"Calls and text messages go over VoLTE (IMS), through the S20's own modem." forKey:@"footerText"];
+    [svcg setProperty:@"Calls and outgoing texts require registration with your carrier’s VoLTE service."
+               forKey:@"footerText"];
 
     NSArray *items = @[top, data,
         netg, value_row(@"Network", self, @selector(network:)), value_row(@"Signal", self, @selector(signal:)),
@@ -165,7 +173,7 @@ static NSString *page_signature(NSDictionary *st)
     (void)specifier;
     BOOL fresh = NO;
     NSDictionary *st = cell_state(&fresh);
-    if (!fresh) return @"No Service";
+    if (!fresh) return st[@"boot_status"] ?: @"No Service";
     return [st[@"ios_reg"] intValue] == 2 ? (st[@"operator"] ?: @"Registered") : @"Searching…";
 }
 - (NSString *)signal:(PSSpecifier *)specifier
@@ -197,7 +205,8 @@ static NSString *page_signature(NSDictionary *st)
     (void)specifier;
     BOOL fresh = NO;
     NSDictionary *st = cell_state(&fresh);
-    return fresh && [st[@"plmn"] length] && ![st[@"plmn"] isEqualToString:@"000000"] ? @"Ready" : @"—";
+    if (!fresh) return @"—";
+    return [st[@"sim_identified"] boolValue] ? @"Detected" : @"Waiting for SIM";
 }
 - (NSString *)plmn:(PSSpecifier *)specifier
 {
@@ -218,7 +227,7 @@ static int ims_state(void)
     if (!f) return 0;
     int n = fscanf(f, "ims %ld %ld registered %d", &pid, &t, &reg);
     fclose(f);
-    if (n != 3 || time(NULL) - t > 15) return 0;
+    if (n != 3 || time(NULL) < t || time(NULL) - t > 15) return 0;
     return reg ? 2 : 1;
 }
 static BOOL provider_alive(void)
@@ -244,9 +253,11 @@ static BOOL provider_alive(void)
 - (NSString *)sms:(PSSpecifier *)specifier
 {
     (void)specifier;
-    return ims_state() == 2 ? @"Available (over IMS)" : @"Not available";
+    return ims_state() == 2 ? @"IMS registered" : @"Not registered";
 }
 @end
+
+#include "tweak_settings.h"
 
 static NSArray *(*root_specifiers)(id, SEL);
 static Class hooked_class;
@@ -292,6 +303,12 @@ static NSArray *cellular_root_specifiers(id self, SEL command)
     dispatch_once(&entered, ^{ diagnostic("root-specifiers-entered"); });
     NSArray *original = root_specifiers(self, command);
     if (![original isKindOfClass:NSArray.class]) return original;
+    // A child controller can still be using the selected specifier. Do not
+    // replace the root's backing array or either link on a repeated read.
+    for (PSSpecifier *s in original) {
+        if ([s respondsToSelector:@selector(propertyForKey:)] &&
+            [[s propertyForKey:@"id"] isEqual:RWTweaksID]) return original;
+    }
     NSMutableArray *items = [original mutableCopy];
     NSUInteger insert = NSNotFound;
     for (NSUInteger i = 0; i < items.count; i++) {
@@ -306,8 +323,12 @@ static NSArray *cellular_root_specifiers(id self, SEL command)
         if ([identifier isEqual:@"Bluetooth"]) insert = i + 1;
     }
     if (insert == NSNotFound) {
-        /* Avoid an unexpected layout when the root list isn't initialized yet. */
-        return original;
+        if (!items.count) return original;
+        // A custom Settings layout may omit the network section.
+        // Attach to the last existing group so repeated reads do not add sections.
+        [items addObject:rwTweaksRow()];
+        store_specifiers(self,items);
+        return items;
     }
     PSSpecifier *cell = [PSSpecifier preferenceSpecifierNamed:@"Cellular" target:nil
         set:NULL get:NULL detail:RWCellularSettingsController.class cell:1 edit:Nil];
@@ -315,6 +336,7 @@ static NSArray *cellular_root_specifiers(id self, SEL command)
     [cell setProperty:@YES forKey:@"enabled"];
     [cell setProperty:cellular_icon() forKey:@"iconImage"];
     [items insertObject:cell atIndex:MIN(insert, items.count)];
+    [items insertObject:rwTweaksRow() atIndex:MIN(insert+1,items.count)];
     store_specifiers(self, items);
     static dispatch_once_t row_once;
     dispatch_once(&row_once, ^{ diagnostic("cellular-row-ready"); });
@@ -343,7 +365,7 @@ static void install_root_hook(void)
     hooked = YES;
     hooked_class = cls;
     diagnostic("menu-hook-installed");
-    NSLog(@"RedwoodCellular: Settings Cellular menu installed (radio unavailable)");
+    NSLog(@"RedwoodCellular: Settings Cellular menu installed");
     /* The first root list may already exist by the time this main-queue task
      * runs. Refresh only Settings' own root, not every preferences controller. */
     for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {

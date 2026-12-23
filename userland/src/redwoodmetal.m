@@ -734,6 +734,11 @@ rw_log_repeat(char sev, const char *cat, unsigned long times, const char *fmt, .
  * and which this translator refuses ("a store of a pointer into memory"). Counting those is
  * how a boot says whether the missing corners and fills are that.
  */
+/* Shipping z3s builds leave per-frame accounting off. Never gate command
+ * submission, fences, completions, validation or error handling on this flag. */
+#ifndef RW_METAL_PERF
+#define RW_METAL_PERF 1
+#endif
 static pthread_mutex_t rw_stats_lock = PTHREAD_MUTEX_INITIALIZER;
 
 /* RWM_SYNC=1: -commit waits for the GPU itself, as it did until 25 October */
@@ -798,6 +803,7 @@ static const char *rw_texture_type_name(unsigned type);
 static void
 rw_note_alloc(const struct rwa_texture_shape *shape, uint64_t bytes, uint64_t ns)
 {
+	if (!RW_METAL_PERF) return;
 	pthread_mutex_lock(&rw_stats_lock);
 	if (shape != NULL) {
 		unsigned i;
@@ -828,6 +834,7 @@ rw_note_alloc(const struct rwa_texture_shape *shape, uint64_t bytes, uint64_t ns
 static void
 rw_note_free(bool texture, uint64_t lived_ns)
 {
+	if (!RW_METAL_PERF) return;
 	pthread_mutex_lock(&rw_stats_lock);
 	if (texture) {
 		rw_perf.tex_freed++;
@@ -1460,14 +1467,16 @@ rw_stats_install(void)
 		(void)t;
 		rw_stats_print();
 	});
-	perf_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
-	    dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
-	dispatch_source_set_timer(perf_timer, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC),
-	    5 * NSEC_PER_SEC, NSEC_PER_SEC / 10);
-	dispatch_source_set_event_handler(perf_timer, ^{
-		rw_perf_tick();
-	});
-	dispatch_resume(perf_timer);
+	if (RW_METAL_PERF) {
+		perf_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
+		    dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+		dispatch_source_set_timer(perf_timer, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC),
+		    5 * NSEC_PER_SEC, NSEC_PER_SEC / 10);
+		dispatch_source_set_event_handler(perf_timer, ^{
+			rw_perf_tick();
+		});
+		dispatch_resume(perf_timer);
+	}
 	/*
 	 * The profiler in any Metal process by its own name, com.redwood.metal.prof.<process>: a frame of an
 	 * animation is the app's work (SpringBoard's touch handling and layout) before it is the window
@@ -3363,11 +3372,13 @@ rw_note_view(const struct rwa_texture_shape *from, NSUInteger format, NSUInteger
 	    &shape, &info, why, sizeof(why));
 
 	t_compile = rw_now_ns() - t_compile;
-	pthread_mutex_lock(&rw_stats_lock);
-	rw_perf.compiles++;
-	rw_perf.compile_ns += t_compile;
-	rw_perf.compile_max = MAX(rw_perf.compile_max, t_compile);
-	pthread_mutex_unlock(&rw_stats_lock);
+	if (RW_METAL_PERF) {
+		pthread_mutex_lock(&rw_stats_lock);
+		rw_perf.compiles++;
+		rw_perf.compile_ns += t_compile;
+		rw_perf.compile_max = MAX(rw_perf.compile_max, t_compile);
+		pthread_mutex_unlock(&rw_stats_lock);
+	}
 
 	/* one line per pipeline (the first 300 of a process, every refusal after that): which
 	 * functions, how big, specialised or not, and the answer */
@@ -5070,11 +5081,13 @@ rw_note_view(const struct rwa_texture_shape *from, NSUInteger format, NSUInteger
 	unlock(_iosurface, 1, NULL);
 	_copySeed = seed;
 	_copiedOnce = YES;
-	pthread_mutex_lock(&rw_stats_lock);
-	rw_perf.copies++;
-	rw_perf.copy_bytes += (uint64_t)row * _shape.height;
-	rw_perf.copy_ns += rw_now_ns() - t_copy;
-	pthread_mutex_unlock(&rw_stats_lock);
+	if (RW_METAL_PERF) {
+		pthread_mutex_lock(&rw_stats_lock);
+		rw_perf.copies++;
+		rw_perf.copy_bytes += (uint64_t)row * _shape.height;
+		rw_perf.copy_ns += rw_now_ns() - t_copy;
+		pthread_mutex_unlock(&rw_stats_lock);
+	}
 }
 
 - (BOOL)redwoodIsCopy { return _copied && _iosurface != NULL; }
@@ -6323,10 +6336,12 @@ rw_mps_facts(id commandBuffer, id device)
 		}
 		/* "GPU wait" is the fence alone: from when this completion's turn came to the fence */
 		signalled = rw_now_ns();
-		pthread_mutex_lock(&rw_stats_lock);
-		rw_perf.wait_ns += signalled - started;
-		rw_perf.wait_max = MAX(rw_perf.wait_max, signalled - started);
-		pthread_mutex_unlock(&rw_stats_lock);
+		if (RW_METAL_PERF) {
+			pthread_mutex_lock(&rw_stats_lock);
+			rw_perf.wait_ns += signalled - started;
+			rw_perf.wait_max = MAX(rw_perf.wait_max, signalled - started);
+			pthread_mutex_unlock(&rw_stats_lock);
+		}
 		dispatch_group_leave(_inflight);
 		for (id handler in completed) {
 			[self redwoodDeliver:(void (^)(id))handler];
@@ -6334,11 +6349,13 @@ rw_mps_facts(id commandBuffer, id device)
 		[completed release];
 		ended = rw_now_ns();
 		[_queue redwoodCompletionDone];
-		pthread_mutex_lock(&rw_stats_lock);
-		rw_perf.completions++;
-		rw_perf.completion_ns += ended - submitted;
-		rw_perf.completion_max = MAX(rw_perf.completion_max, ended - submitted);
-		pthread_mutex_unlock(&rw_stats_lock);
+		if (RW_METAL_PERF) {
+			pthread_mutex_lock(&rw_stats_lock);
+			rw_perf.completions++;
+			rw_perf.completion_ns += ended - submitted;
+			rw_perf.completion_max = MAX(rw_perf.completion_max, ended - submitted);
+			pthread_mutex_unlock(&rw_stats_lock);
+		}
 		if (ended - submitted > 100 * NSEC_PER_MSEC) {
 			int ran_pri, ran_base, role, darwinbg;
 
@@ -6513,6 +6530,7 @@ rw_commit_report(uint64_t draws, uint64_t commit_ns, uint64_t wait_ns,
 {
 	static int slow_ms = -1;
 
+	if (!RW_METAL_PERF) return;
 	if (slow_ms < 0) {
 		const char *e = getenv("RWM_SLOW_MS");
 		slow_ms = e != NULL ? atoi(e) : 6;
@@ -6639,7 +6657,7 @@ rw_commit_report(uint64_t draws, uint64_t commit_ns, uint64_t wait_ns,
 		unsigned px = 0, py = 0;
 		id probed = nil;
 
-		rw_commit_note(rw_work_label(work), top, topn, &ntop);
+		if (RW_METAL_PERF) rw_commit_note(rw_work_label(work), top, topn, &ntop);
 		if (trace) {
 			[self traceWork:work];
 			probed = [self probeTarget:work x:&px y:&py];
@@ -7010,28 +7028,30 @@ done:
 	uint64_t draw_total = rw_now_ns() - t_draw;
 	static int slow_draw_us = -1;
 
-	pthread_mutex_lock(&rw_stats_lock);
-	rw_perf.draw_calls++;
-	rw_perf.draw_ns += draw_total;
-	rw_perf.gallium_ns += gallium_ns;
-	pthread_mutex_unlock(&rw_stats_lock);
-	if (slow_draw_us < 0) {
-		const char *e = getenv("RWM_SLOW_DRAW_US");
-		slow_draw_us = e != NULL ? atoi(e) : 300;
-	}
-	/*
-	 * A draw that costs far more than the ~30 us one costs on average: the frame it is in is
-	 * the one the user calls slow, and the label plus the counts say whether it is a state
-	 * change, a texture that had to be imported, or the library itself.
-	 */
-	if (slow_draw_us > 0 && draw_total >= (uint64_t)slow_draw_us * 1000ULL) {
-		NSString *dl = [work->render label];
+	if (RW_METAL_PERF) {
+		pthread_mutex_lock(&rw_stats_lock);
+		rw_perf.draw_calls++;
+		rw_perf.draw_ns += draw_total;
+		rw_perf.gallium_ns += gallium_ns;
+		pthread_mutex_unlock(&rw_stats_lock);
+		if (slow_draw_us < 0) {
+			const char *e = getenv("RWM_SLOW_DRAW_US");
+			slow_draw_us = e != NULL ? atoi(e) : 300;
+		}
+		/*
+		 * A draw that costs far more than the ~30 us one costs on average: the frame it is in is
+		 * the one the user calls slow, and the label plus the counts say whether it is a state
+		 * change, a texture that had to be imported, or the library itself.
+		 */
+		if (slow_draw_us > 0 && draw_total >= (uint64_t)slow_draw_us * 1000ULL) {
+			NSString *dl = [work->render label];
 
-		m2m_log('W', "PERF", "slow draw: %.1f ms (Gallium %.1f ms) %s | %u colour, %u tex, %u vbuf, "
-		    "%u fbuf, %u sampler%s%s\n", draw_total / 1e6, gallium_ns / 1e6,
-		    dl != nil ? [dl UTF8String] : "(no label)", work->colorCount, work->textureCount,
-		    work->vertexBufferCount, work->count, work->samplerCount,
-		    work->hasScissor ? ", scissor" : "", work->hasViewport ? ", viewport" : "");
+			m2m_log('W', "PERF", "slow draw: %.1f ms (Gallium %.1f ms) %s | %u colour, %u tex, %u vbuf, "
+			    "%u fbuf, %u sampler%s%s\n", draw_total / 1e6, gallium_ns / 1e6,
+			    dl != nil ? [dl UTF8String] : "(no label)", work->colorCount, work->textureCount,
+			    work->vertexBufferCount, work->count, work->samplerCount,
+			    work->hasScissor ? ", scissor" : "", work->hasViewport ? ", viewport" : "");
+		}
 	}
 	{
 		RedwoodMetalRenderPipeline *rp = work->render;

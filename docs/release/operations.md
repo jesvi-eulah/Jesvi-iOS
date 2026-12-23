@@ -91,7 +91,9 @@ Inspect current repository visibility and run status rather than treating config
    `python3 tools/release/hosted_inputs.py pack --root /path/to/clean-checkout --output /private/staging/board-inputs.tar.gz`.
    It verifies the selected inputs against their existing private-input lock,
    includes firmware (including fingerprint), board/tool files, HFS kits and the
-   reviewed bootstrap, and rejects personal Wi-Fi configuration. It does not include
+   reviewed bootstrap, and rejects personal Wi-Fi configuration. x1slte UEFI/DTB
+   inputs are included when present; y2s/z3s obtain their UEFI and stock DTBH from
+   the separate firmware workflow. It does not include
    built images, Apple extraction, SSH settings or the development workspace.
 3. For a public build repository, encrypt `board-inputs.tar.gz` with age and upload
    `board-inputs.tar.gz.age` as a release asset. Set
