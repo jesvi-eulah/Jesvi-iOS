@@ -967,22 +967,29 @@ gpu_cycles(void)
 }
 
 /*
- * scheduler() issues one job and waits for completion before starting
- * another. Keep a single monotonic total for the governor. gpu_time
- * retains the individual job classes for the five-second log.
+ * The GPU's busy time since boot, per kind of job (fragment, vertex/tiler/compute), never reset: what the
+ * clock governor (redwood_exynos_acpm.c) reads its load from, through redwood_mali_busy_pct.
  */
-static uint64_t gpu_busy_total;
+static uint64_t gpu_busy_total[2];
+extern int redwood_fb_track_bursts;     /* dvfs_quiet=1 (z3s) */
 
-/* One reader (the governor). Its first call establishes the baseline. */
+/* One reader (the governor). Its first call establishes the baseline.
+ * scheduler() runs one job at a time, so the load is the sum of the two kinds: dvfs_quiet=1 reads it so. The
+ * other phones keep the busier of the two, which their clock steps were chosen with. */
 int redwood_mali_busy_pct(void);
 int
 redwood_mali_busy_pct(void)
 {
-	static uint64_t last_at, last_busy;
-	uint64_t now = mach_absolute_time(), busy = os_atomic_load(&gpu_busy_total, relaxed);
-	int pct = last_at ? rw_serial_gpu_pct(busy - last_busy, now - last_at) : -1;
+	static uint64_t last_at, last_busy[2];
+	uint64_t now = mach_absolute_time();
+	uint64_t b0 = os_atomic_load(&gpu_busy_total[0], relaxed), b1 = os_atomic_load(&gpu_busy_total[1], relaxed);
+	uint64_t d0 = b0 - last_busy[0], d1 = b1 - last_busy[1];
+	uint64_t busy = redwood_fb_track_bursts ? d0 + d1 : d0 > d1 ? d0 : d1;
+	int pct = last_at ? rw_serial_gpu_pct(busy, now - last_at) : -1;
+
 	last_at = now;
-	last_busy = busy;
+	last_busy[0] = b0;
+	last_busy[1] = b1;
 	return pct;
 }
 
@@ -1008,7 +1015,7 @@ gpu_time_done(unsigned slot, uint64_t ran, uint64_t now)
 	if (ns > GPU_SLOW_JOB_NS) {
 		redwood_gpu_slow_wake(now);
 	}
-	os_atomic_add(&gpu_busy_total, ran, relaxed);
+	os_atomic_add(&gpu_busy_total[slot], ran, relaxed);
 	gpu_time.count[slot]++;
 	gpu_time.busy[slot] += ran;
 	gpu_time.longest[slot] = ran > gpu_time.longest[slot] ? ran : gpu_time.longest[slot];
@@ -1073,8 +1080,8 @@ scheduler(__unused void *parameter, __unused wait_result_t result)
 			}
 		}
 		unsigned slot = (running->requirements & REDWOOD_MALI_JOB_FS) ? 0 : 1;
-		/* Read queue ownership under the lock. Charge the IRQ path's spin
-		 * budget once per job, including any timed rechecks of that job. */
+		/* Read queue ownership under the lock. With dvfs_quiet=1 the IRQ path's
+		 * spin budget is charged once per job, including timed rechecks of it. */
 		uint32_t spin_us = job_tail - job_head > 1 ? mali_spin_us : 0;
 		if (use_irq && spin_us) spin_us = redwood_gpu_spin_budget_us(spin_us);
 
@@ -1088,7 +1095,7 @@ scheduler(__unused void *parameter, __unused wait_result_t result)
 
 			nanoseconds_to_absolutetime((uint64_t)spin_us * NSEC_PER_USEC, &until);
 			now = mach_absolute_time();
-			until += use_irq ? started : now;
+			until += use_irq && redwood_fb_track_bursts ? started : now;
 			if (now < until) stat_spun++;
 			while (now < until) {
 				if ((mr(JOB_INT_RAWSTAT) & bits) != 0 || mr(MMU_INT_RAWSTAT) != 0) {
