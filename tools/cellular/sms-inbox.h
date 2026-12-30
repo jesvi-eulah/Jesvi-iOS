@@ -12,7 +12,11 @@
 static void sms_to_inbox(const char *from,unsigned ref,const char *text)
 {
     const char *dir="/var/tmp/redwood-cell/sms-in";
-    if (!from[0] || strpbrk(from,"\r\n")) return;
+    /* The modem or the network has been told that this text arrived: never drop it for its sender.
+     * The sender is the first line of the file, so it must not be empty or hold a line break. */
+    char name[64];
+    snprintf(name,sizeof(name),"%s",from[0]?from:"Unknown");
+    for (char *c=name;*c;c++) if (*c=='\r' || *c=='\n') *c=' ';
     if (mkdir(dir,0700) && errno!=EEXIST) return;
     struct stat st;
     if (lstat(dir,&st) || !S_ISDIR(st.st_mode)) return;
@@ -25,7 +29,7 @@ static void sms_to_inbox(const char *from,unsigned ref,const char *text)
     time_t now=time(NULL);
     char path[160];
     snprintf(path,sizeof(path),"%s/%lld-%u-%s.txt",dir,(long long)now,ref,strrchr(tmp,'.')+1);
-    int ok=fprintf(q,"%s\n%lld\n%s",from,(long long)now,text)>0 &&
+    int ok=fprintf(q,"%s\n%lld\n%s",name,(long long)now,text)>0 &&
         !fflush(q) && !fchmod(fd,0600) && !fchown(fd,501,501);
     if (fclose(q) || !ok || rename(tmp,path)) unlink(tmp);
 }

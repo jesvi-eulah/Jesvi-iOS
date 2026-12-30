@@ -590,6 +590,8 @@ static void modem_status(const char *state)
     if (f) {fputs(state,f);fclose(f);rename("/var/tmp/redwood-cell/boot-status.tmp",path);}
 }
 static int data_is_up(void);
+#define IDENTITY_TRIES 8u
+static unsigned identity_tries;         /* how often the SIM's IMSI and the IMEI were asked for */
 static void cell_publish(void)
 {
     char tmp[]="/var/tmp/redwood-cell/state.tmp";
@@ -605,7 +607,8 @@ static void cell_publish(void)
      * empty values, or it will consume the following key as the value. */
     if (network_seen()) fprintf(f,"operator %s\nplmn %s\n",op,cell.plmn);
     if (network_seen() && cell.have_rssi) fprintf(f,"dbm %d\n",cell.rssi_dbm);
-    fprintf(f,"sim_identified %d\n",ims.imsi[0]!=0);
+    /* 0 only once the SIM had its chances to answer: SpringBoard shows "No SIM" for it. Until then the line is left out. */
+    if (ims.imsi[0] || identity_tries>=IDENTITY_TRIES) fprintf(f,"sim_identified %d\n",ims.imsi[0]!=0);
     if (digi_ro_sim(ims.imsi)) fputs("sim_country ro\n",f);
     fprintf(f,"bars %d\nmax 4\nreg %d\nrat LTE\nios_reg %d\nios_data %d\nupdated %llu\n",
         network_seen() && cell.have_rssi ? cell.bars : 0,cell.reg_raw,network_seen()?2:3,7,(unsigned long long)time(NULL));
@@ -1185,9 +1188,9 @@ static int online_handshake(unsigned seconds)
         if (online && stay_mode) {
             /* The SIM identity is needed BEFORE selecting the data APN. Query it
              * independently of Internet/IMS success and bound the retries. */
-            static uint64_t identity_at;static unsigned identity_tries;
+            static uint64_t identity_at;
             uint64_t now=now_us(NULL);
-            if ((!ims.imsi[0] || !ims.imei[0]) && identity_tries<8 && now>=identity_at) {
+            if ((!ims.imsi[0] || !ims.imei[0]) && identity_tries<IDENTITY_TRIES && now>=identity_at) {
                 identity_at=now+8000000ull;identity_tries++;
                 if (!ims.imsi[0]) ctl_line((char[]){"fmt 0a 02 02"});
                 if (!ims.imei[0]) ctl_line((char[]){"fmt 0a 03 02 01"});
@@ -1256,7 +1259,8 @@ static int online_handshake(unsigned seconds)
                 time_t wall_now=time(NULL),last_restart=has_last_restart?ws.st_mtime:0;
                 if (!cellular_watchdog_restart_allowed(has_last_restart,(long)wall_now,(long)last_restart)) {
                     printf("cellular: watchdog: still unregistered, but a modem reset was already made within 15 min; leaving it up\n");fflush(stdout);
-                    online_at=~0ull>>1;
+                    /* with a SIM in it look again, so that a second bad start is restarted once the 15 min are over */
+                    online_at=ims.imsi[0]?now:~0ull>>1;
                 } else {
                     static const char marker[]="registration restart\n";
                     mkdir("/var/tmp/redwood-cell",0755);

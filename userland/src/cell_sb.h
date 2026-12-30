@@ -120,11 +120,18 @@ cell_radio_dead(id self, SEL sel)
 	return NO;
 }
 
+/* Only the running modem can say that there is no SIM: while it starts, or is off, that is not known. */
+static int
+cell_no_sim(void)
+{
+	return cell_state.valid && cell_state.sim_identified == 0;
+}
+
 static BOOL
 cell_sim_present(id self, SEL sel, long slot)
 {
 	cell_provider = self;
-	return slot == 1 && cell_state.valid && cell_state.sim_identified != 0 ? YES : cell_orig_sim_present(self, sel, slot);
+	return slot == 1 && !cell_no_sim() ? YES : cell_orig_sim_present(self, sel, slot);
 }
 
 static void
@@ -189,7 +196,7 @@ cell_subscription(id self, SEL sel, long slot)
 	id info;
 
 	cell_provider = self;
-	if (slot != 1 || mutable_class == Nil || !cell_state.valid || cell_state.sim_identified == 0) {
+	if (slot != 1 || mutable_class == Nil || cell_no_sim()) {
 		return cell_orig_subscription(self, sel, slot);
 	}
 	info = ((id (*)(id, SEL))objc_msgSend)(((id (*)(Class, SEL))objc_msgSend)(mutable_class, sel_registerName("alloc")),
@@ -201,7 +208,7 @@ cell_subscription(id self, SEL sel, long slot)
 	cell_set(info, "setSIMLabel:", cell_nsstring("Primary"));
 	cell_set(info, "setShortSIMLabel:", cell_nsstring("P"));
 	cell_set(info, "setSIMStatus:", cell_nsstring("kCTSIMSupportSIMStatusReady"));
-	unsigned long reg = cell_state.ios_reg >= 0 ? (unsigned long)cell_state.ios_reg : cell_reg_registered;
+	unsigned long reg = !cell_state.valid ? 3 /* notRegistered */ : cell_state.ios_reg >= 0 ? (unsigned long)cell_state.ios_reg : cell_reg_registered;
 	unsigned long data = cell_state.ios_data >= 0 ? (unsigned long)cell_state.ios_data : cell_data_lte;
 
 	if (reg != ~0UL) {
