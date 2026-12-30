@@ -427,8 +427,17 @@ static void mux_worker(__unused void *arg, __unused wait_result_t result) {
 		}
 		if (up && quiet < 50) {
 			delay_for_interval(1, NSEC_PER_MSEC);   /* data moved in the last 50 ms */
+		} else if (!up) {
+			/* No sockets to service until a link arrives. Arm under
+			 * the same lock as generation changes so reconnect cannot
+			 * land between checking the cable and going to sleep. */
+			lck_spin_lock(&mux_lock);
+			bool sleep_link = generation == gen && !mux_link;
+			if (sleep_link) assert_wait((event_t)&mux_wake_event, THREAD_UNINT);
+			lck_spin_unlock(&mux_lock);
+			if (sleep_link) thread_block(THREAD_CONTINUE_NULL);
 		} else {
-			assert_wait_timeout((event_t)&mux_wake_event, THREAD_UNINT, up ? 20 : 100, NSEC_PER_MSEC);
+			assert_wait_timeout((event_t)&mux_wake_event, THREAD_UNINT, 20, NSEC_PER_MSEC);
 			thread_block(THREAD_CONTINUE_NULL);
 		}
 	}

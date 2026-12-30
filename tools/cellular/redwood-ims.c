@@ -31,6 +31,7 @@
 #include <signal.h>
 #include <dirent.h>
 #include "sms-pdu.h"
+#include "carrier.h"
 
 /* every log line about calls carries the time (A, 2026-11-14: late rings could not be measured without it) */
 static const char *ts_now(void)
@@ -91,22 +92,21 @@ static int load_cfg(void)
         else if (!strcmp(k,"imei")) snprintf(cfg.imei,sizeof(cfg.imei),"%s",v);
     }
     fclose(f);
-    if (!up || !cfg.npc || strlen(cfg.imsi)<6) return -1;
-    memcpy(cfg.mcc,cfg.imsi,3);memcpy(cfg.mnc,cfg.imsi+3,3);   /* India: 3-digit MNC */
+    if (!up || !cfg.npc || !cfg.ifn[0] || strlen(cfg.imsi)<6 ||
+        strspn(cfg.imsi,"0123456789")!=strlen(cfg.imsi)) return -1;
+    memcpy(cfg.mcc,cfg.imsi,3);
+    /* TS 23.003: left-pad a two-digit MNC in the IMS realm. Never consume a
+     * subscriber digit as part of DIGI's MNC. Retain the original path elsewhere. */
+    if (digi_ro_sim(cfg.imsi)) snprintf(cfg.mnc,sizeof(cfg.mnc),"0%.2s",cfg.imsi+3);
+    else memcpy(cfg.mnc,cfg.imsi+3,3);
     snprintf(cfg.realm,sizeof(cfg.realm),"ims.mnc%s.mcc%s.3gppnetwork.org",cfg.mnc,cfg.mcc);
     return 0;
 }
 static void show(const char *m)
-{   /* a SIP message with the IMSI, the IMEI, the challenge and the digest masked */
-    const char *p=m;size_t L=strlen(cfg.imsi),E=strlen(cfg.imei)>=14?14:0;
-    while (*p) {
-        if (L && !strncmp(p,cfg.imsi,L)) {printf("%.5s**********",cfg.imsi);p+=L;}
-        else if (E && !strncmp(p,cfg.imei,8)) {printf("<imei>");p+=8;while (*p && *p!='>' && *p!='"') p++;}
-        else if (!strncmp(p,"nonce=\"",7) || !strncmp(p,"response=\"",10)) {
-            const char *q=strchr(p,'"')+1,*e=strchr(q,'"');
-            fwrite(p,1,(size_t)(q-p),stdout);if (e>q) printf("<%d chars>",(int)(e-q));p=e?e:q;
-        } else putchar(*p++);
-    }
+{
+    /* Raw SIP messages may contain telephone numbers, identities and SMS text. */
+    if (!strncmp(m,"SIP/2.0 ",8)) printf("IMS: response %d\n",atoi(m+8));
+    else printf("IMS: incoming request\n");
 }
 static const char *opt(int argc,char **argv,const char *k,const char *def)
 {for (int i=1;i+1<argc;i++) if (!strcmp(argv[i],k)) return argv[i+1];return def;}
@@ -344,6 +344,10 @@ static int recv_msg(int s,char *b,size_t cap,int secs)
  * and send RP-ACK {0x02, ref, 0x41, 2, SMS-DELIVER-REPORT 00 00} in a MESSAGE of our own back to the sender URI. */
 static void sms_job_result(unsigned ref,int ok);
 static char sms_route[1600],sms_impu[256],sms_sc_uri[128];static uint8_t sms_sc[12];static unsigned sms_scl,sms_mr,sms_rpref=1;
+static const char *sms_center_path(void)
+{
+    return digi_ro_sim(cfg.imsi)?"/var/root/cell-smsc-22605":"/var/root/cell-smsc";
+}
 static void sms_keep_registration(const char *ok)
 {   /* Service-Route(s) -> Route lines for our own requests; first P-Associated-URI as our identity */
     size_t o=0;const char *q=ok;sms_route[0]=sms_impu[0]=0;
@@ -355,14 +359,7 @@ static void sms_keep_registration(const char *ok)
     if (a) {const char *b=strchr(a,'<'),*e=b?strchr(b,'>'):NULL;if (b && e && e-b<(long)sizeof(sms_impu)) snprintf(sms_impu,sizeof(sms_impu),"%.*s",(int)(e-b-1),b+1);}
     printf("SMS: %s Route line(s), identity %s\n",o?"with":"no",sms_impu[0]?"known":"unknown");
 }
-static void sms_to_inbox(const char *from,unsigned ref,const char *text)
-{   /* for the Messages app: /var/tmp/redwood-cell/sms-in/<time>-<ref>.txt = sender, unix time, text (mobile, 0600) */
-    mkdir("/var/tmp/redwood-cell/sms-in",0700);chown("/var/tmp/redwood-cell/sms-in",501,501);
-    char fn[160],tmp[170];static unsigned seq;snprintf(fn,sizeof(fn),"/var/tmp/redwood-cell/sms-in/%lld-%u-%u.txt",(long long)time(NULL),ref,seq++);
-    snprintf(tmp,sizeof(tmp),"%s.tmp",fn);
-    FILE *q=fopen(tmp,"w");
-    if (q) {fchmod(fileno(q),0600);fprintf(q,"%s\n%lld\n%s",from,(long long)time(NULL),text);fclose(q);chown(tmp,501,501);rename(tmp,fn);}
-}
+#include "sms-inbox.h"
 /* concatenated texts (TS 23.040 UDH IEI 00 / 08): parts held per sender+reference until complete or 5 minutes old */
 static struct {char from[64];unsigned ref,total;time_t first;char *part[32];} sms_cat[8];
 static int sms_concat_info(const uint8_t *pdu,unsigned n,unsigned *ref,unsigned *total,unsigned *seq)
@@ -386,7 +383,7 @@ static void sms_cat_flush(int i,int complete)
         size_t L=strlen(t);if (o+L+1<sizeof(all)) {memcpy(all+o,t,L);o+=L;all[o]=0;}
         free(sms_cat[i].part[k]);sms_cat[i].part[k]=NULL;
     }
-    printf("SMS: %u-part text from …%s joined%s\n",sms_cat[i].total,strlen(sms_cat[i].from)>4?sms_cat[i].from+strlen(sms_cat[i].from)-4:sms_cat[i].from,complete?"":" (parts missing after 5 min)");fflush(stdout);
+    printf("SMS: %u-part text joined%s\n",sms_cat[i].total,complete?"":" (parts missing after 5 min)");fflush(stdout);
     sms_to_inbox(sms_cat[i].from,sms_cat[i].ref,all);
     sms_cat[i].from[0]=0;
 }
@@ -468,13 +465,13 @@ static int sms_incoming(int sock,const char *req,size_t len,int portc)
     if (b[0]!=0x01) {printf("SMS: RP message type %u from the network, %zu bytes\n",b[0],n);return 1;}
     unsigned ref=b[1],i=2;
     if (i>=n) return 1;
-    unsigned ol=b[i];if (ol>=2 && ol<=sizeof(sms_sc) && i+1+ol<=n) {memcpy(sms_sc,b+i+1,ol);sms_scl=ol;}
+    unsigned ol=b[i];
     i+=1+ol;if (i>=n) return 1;
     unsigned dl=b[i];i+=1+dl;if (i>=n) return 1;
     unsigned ul=b[i++];
     char from[64]="?",text[1600]="",when[32]="";uint8_t pdu[260];int ok=0;
     if (i+ul<=n && ul<sizeof(pdu)-1) {pdu[0]=0;memcpy(pdu+1,b+i,ul);ok=!sms_decode(pdu,ul+1,from,sizeof(from),text,sizeof(text),when,sizeof(when));}
-    printf("SMS (IMS) from %s at %s: %s\n",from,when,ok?text:"(undecoded TPDU)");fflush(stdout);
+    printf("SMS (IMS): %s\n",ok?"decoded":"undecoded TPDU");fflush(stdout);
     if (ok) {
         unsigned cr=0,ct=0,cs=0;int cat=sms_concat_info(pdu,ul+1,&cr,&ct,&cs);
         /* the same text again (same sender, SMSC time stamp, part and text) is an SMSC retry: ACK it, do not show it twice */
@@ -495,15 +492,17 @@ static int sms_incoming(int sock,const char *req,size_t len,int portc)
             {FILE *q=fopen("/var/root/ims-sms-seen","wb");if (q) {fchmod(fileno(q),0600);fwrite(seen,sizeof(seen),1,q);fwrite(&seen_n,sizeof(seen_n),1,q);fclose(q);}}
             sms_to_inbox(from,ref,text);}
     }
-    FILE *f=fopen("/var/root/cell-sms.txt","a");
-    if (f) {fchmod(fileno(f),0600);fprintf(f,"%llu\t%s\t%s\t",(unsigned long long)time(NULL),from,when);
-        if (ok) {for (char *c=text;*c;c++) fputc(*c=='\n'||*c=='\t'?' ':*c,f);} else {fputs("tpdu:",f);for (unsigned k=0;k<ul && i+k<n;k++) fprintf(f,"%02x",b[i+k]);}
-        fputc('\n',f);fclose(f);}
     /* RP-ACK back to the sender (the SMSC's URI in From) */
     if (!hdr(req,"From",fr,sizeof(fr)) || !hdr(req,"Call-ID",ci,sizeof(ci))) return 1;
     const char *u1=strchr(fr,'<'),*u2=u1?strchr(u1,'>'):NULL;if (!u1 || !u2) return 1;
-    if (u2-u1-1<(long)sizeof(sms_sc_uri)) snprintf(sms_sc_uri,sizeof(sms_sc_uri),"%.*s",(int)(u2-u1-1),u1+1);
-    {FILE *q=fopen("/var/root/cell-smsc","w");if (q) {fchmod(fileno(q),0600);fprintf(q,"%s\n",sms_sc_uri);for (unsigned k=0;k<sms_scl;k++) fprintf(q,"%02x",sms_sc[k]);fputc('\n',q);fclose(q);}}
+    /* Keep a learned SMSC separate from any other SIM profile on this phone.
+     * Only cache a complete, decodable message with its RP originator. */
+    if (ok && ol>=2 && ol<=sizeof(sms_sc) && u2>u1+1 && u2-u1-1<(long)sizeof(sms_sc_uri)) {
+        snprintf(sms_sc_uri,sizeof(sms_sc_uri),"%.*s",(int)(u2-u1-1),u1+1);
+        memcpy(sms_sc,b+3,ol);sms_scl=ol;
+        FILE *q=fopen(sms_center_path(),"w");
+        if (q) {fchmod(fileno(q),0600);fprintf(q,"%s\n",sms_sc_uri);for (unsigned k=0;k<sms_scl;k++) fprintf(q,"%02x",sms_sc[k]);fputc('\n',q);fclose(q);}
+    }
     /* The RP-ACK goes to the SMSC: the URI in P-Asserted-Identity of its MESSAGE (TS 24.341 5.3.2.4; Jio: sip:A2P@...).
      * The From URI (the originator's number) is only the fallback: sent there, Jio sometimes answers 403 and the SMSC,
      * never acknowledged, delivers the same text again after ~1 and ~5 min (A, 2026-11-15: triple texts). */
@@ -607,8 +606,9 @@ static int sms_send_tpdu(int sock,int portc,const uint8_t *tp,unsigned t)
 static void sms_smsc_load(void)
 {   /* the SMSC learnt from an earlier incoming text, else Jio's (seen as the sender of every incoming text) */
     if (sms_scl && sms_sc_uri[0]) return;
-    char uri[128]="tel:+917012075009",hex[64]="";
-    FILE *q=fopen("/var/root/cell-smsc","r");
+    char uri[128]="",hex[64]="";
+    if (!strncmp(cfg.imsi,"4058",4)) snprintf(uri,sizeof(uri),"tel:+917012075009");
+    FILE *q=fopen(sms_center_path(),"r");
     if (q) {if (fscanf(q,"%127s %63s",uri,hex)<1) uri[0]=0;fclose(q);}
     if (!uri[0]) return;
     snprintf(sms_sc_uri,sizeof(sms_sc_uri),"%s",uri);
@@ -620,16 +620,25 @@ static void sms_smsc_load(void)
         sms_sc[sms_scl++]=0x91;
         for (size_t k=0;k<nd;k+=2) sms_sc[sms_scl++]=(uint8_t)((dg[k]-'0')|((k+1<nd?dg[k+1]-'0':15)<<4));
     }
-    printf("SMS: SMSC %s\n",sms_sc_uri);
+    printf("SMS: service centre loaded\n");
 }
 static int sms_send(int sock,int portc,const char *number,const char *text,const char *job_id)
 {
     sms_smsc_load();
     if (!sms_scl || !sms_sc_uri[0]) {printf("SMS: no SMSC known yet\n");fflush(stdout);return -1;}
-    char dig[24];size_t nd=0;int intl=number[0]=='+';for (const char *c=number;*c && nd<20;c++) if (*c>='0' && *c<='9') dig[nd++]=*c;dig[nd]=0;
+    char dig[24];size_t nd=0;int intl=number[0]=='+';
+    for (const char *c=number+intl;*c;c++) {
+        if (*c>='0' && *c<='9') {if (nd>=20) return -1;dig[nd++]=*c;}
+        else if (!strchr(" ()-.",*c)) return -1;
+    }
+    dig[nd]=0;
     if (nd<3) {printf("SMS: bad number\n");return -1;}
-    if (!intl && nd==10 && dig[0]>='6') {memmove(dig+2,dig,11);dig[0]='9';dig[1]='1';nd=12;intl=1;}   /* Indian mobile without +91 */
-    else if (!intl && nd==11 && dig[0]=='0') {memmove(dig+2,dig+1,11);dig[0]='9';dig[1]='1';nd=12;intl=1;}
+    int india=!strncmp(cfg.imsi,"404",3) || !strncmp(cfg.imsi,"405",3);
+    if (!intl && digi_ro_sim(cfg.imsi)) {
+        if (ro_national_number(dig)) {memmove(dig+2,dig+1,nd);dig[0]='4';dig[1]='0';nd++;intl=1;}
+        else if (nd>4 && !strncmp(dig,"00",2)) {memmove(dig,dig+2,nd-1);nd-=2;intl=1;}
+    } else if (!intl && india && nd==10 && dig[0]>='6') {memmove(dig+2,dig,11);dig[0]='9';dig[1]='1';nd=12;intl=1;}
+    else if (!intl && india && nd==11 && dig[0]=='0') {memmove(dig+2,dig+1,11);dig[0]='9';dig[1]='1';nd=12;intl=1;}
     int gsm=sms_is_gsm(text);
     static uint16_t u[2048];int n=gsm?(int)strlen(text):sms_utf16(text,u,2048);
     if (n<0 || (gsm && n>153*255) || (!gsm && n>67*255)) {printf("SMS: text not encodable or too long\n");fflush(stdout);return -1;}
@@ -666,7 +675,7 @@ static int sms_send(int sock,int portc,const char *number,const char *text,const
         if (j>=0) sms_ref_job[ref]=(unsigned char)(j+1);
         sent++;pos+=len;
     }
-    printf("--> SMS to …%s: %d character(s) in %d part(s), %s, %d handed to the network\n",nd>4?dig+nd-4:dig,n,parts,gsm?"GSM":"UCS-2",sent);fflush(stdout);
+    printf("--> SMS: %d part(s), %d handed to the network\n",parts,sent);fflush(stdout);
     if (j>=0 && sent==0) {sms_job[j].id[0]=0;return -1;}   /* nothing went out: the caller answers "failed" */
     return 0;                                               /* parts out: their RP-ACK/RP-ERROR answer the job */
 }
@@ -679,12 +688,17 @@ static void sms_outbox(int sock,int portc)
     while ((e=readdir(d))) {
         size_t L=strlen(e->d_name);if (L<5 || strcmp(e->d_name+L-4,".msg") || L-4>=80) continue;
         char fn[300],body[1400];snprintf(fn,sizeof(fn),"/var/tmp/redwood-cell/sms-out/%s",e->d_name);
-        FILE *q=fopen(fn,"r");if (!q) continue;size_t n=fread(body,1,sizeof(body)-1,q);fclose(q);body[n]=0;unlink(fn);
+        FILE *q=fopen(fn,"r");if (!q) continue;
+        struct stat st;
+        int fresh=!fstat(fileno(q),&st) && difftime(time(NULL),st.st_mtime)<180;
+        size_t n=fread(body,1,sizeof(body)-1,q);
+        int complete=fresh && fgetc(q)==EOF && !ferror(q) && !memchr(body,0,n);
+        fclose(q);body[n]=0;unlink(fn);
         char id[80];snprintf(id,sizeof(id),"%.*s",(int)(L-4),e->d_name);
         int retried=0;size_t il=strlen(id);if (il>6 && !strcmp(id+il-6,".retry")) {id[il-6]=0;retried=1;}
         char keep[1400];snprintf(keep,sizeof(keep),"%s",body);
         char *nl=strchr(body,'\n');int rc=-1;
-        if (nl) {*nl=0;rc=sms_send(sock,portc,body,nl+1,id);}
+        if (complete && nl && nl[1]) {*nl=0;rc=sms_send(sock,portc,body,nl+1,id);}
         if (rc>=0) for (int j=0;j<32;j++) if (sms_job[j].id[0] && !strcmp(sms_job[j].id,id)) {sms_job[j].retried=retried;snprintf(sms_job[j].body,sizeof(sms_job[j].body),"%s",keep);}
         if (rc<0) {snprintf(fn,sizeof(fn),"/var/tmp/redwood-cell/sms-out/%s.fail",id);q=fopen(fn,"w");if (q) {fclose(q);chown(fn,501,501);}}
     }
@@ -945,7 +959,7 @@ int main(int argc,char **argv)
             printf("trying P-CSCF %s now\n",idx);fflush(stdout);execv(argv[0],nv);
         }
         return 1;}
-    printf("<-- %.*s\n",(int)(strstr(r,"\r\n")-r),r);
+    show(r);
     if (strncmp(r,"SIP/2.0 401",11)) {show(r);isim_close();return 1;}
     char www[900],secs[900],nonce[300]={0};
     if (!hdr(r,"WWW-Authenticate",www,sizeof(www)) || !hdr(r,"Security-Server",secs,sizeof(secs))) {printf("401 without a challenge or Security-Server\n");show(r);isim_close();return 1;}
@@ -1025,7 +1039,7 @@ int main(int argc,char **argv)
     if (send(s,m,(size_t)n,0)<0) {perror("send (protected)");ipsec_flush();return 1;}
     do n=recv_msg(s,r,sizeof(r),10); while (n>0 && !strncmp(r,"SIP/2.0 1",9));
     if (n<=0) {printf("no answer to the protected REGISTER (the SAs stay for a look: redwood-ims --flush removes them)\n");return 1;}
-    printf("<-- %.*s\n",(int)(strstr(r,"\r\n")-r),r);show(r);
+    show(r);
     if (strncmp(r,"SIP/2.0 200",11)) {ipsec_flush();return 1;}
     printf("REGISTERED\n");
     /* the registration is refreshable from here on (reg_build: refresh in place, sign-off). (The sign-off of 08:53 was
@@ -1189,16 +1203,9 @@ int main(int argc,char **argv)
             if (!strncmp(r,"SIP/2.0",7) && call_response(r)) continue;
             if (strncmp(r,"SIP/2.0",7) && i!=1 && call_request(p[i].fd,r)) continue;
             if (strncmp(r,"SIP/2.0",7)) {      /* a request: 200 with its Via/From/To/Call-ID/CSeq */
-                /* An INVITE (a call to us) must NOT get a bare 200: the caller would be connected to silence, and
-                 * billed. Until calls exist: 100 Trying, the request saved (root-only, for working out the call
-                 * flow), then 486 Busy Here. The ACK for the 486 needs no answer. (2026-11-13) */
+                /* No media session for this INVITE. Never answer it with a bare 200. */
                 int invite=!strncmp(r,"INVITE ",7);
                 const char *status=invite?"486 Busy Here":"200 OK";
-                if (invite) {
-                    char fn[96];snprintf(fn,sizeof(fn),"/var/root/ims-invite-%ld.txt",(long)time(NULL));
-                    int fd=open(fn,O_WRONLY|O_CREAT|O_TRUNC,0600);if (fd>=0) {(void)write(fd,r,(size_t)g);close(fd);}
-                    printf("INCOMING CALL: saved %s, answered busy (calls not implemented yet)\n",fn);
-                }
                 char via[900],fr[300],to[300],ci[200],cq[80];int o=0;
                 if (invite) {
                     o=snprintf(m,sizeof(m),"SIP/2.0 100 Trying\r\n");

@@ -19,21 +19,24 @@
  *   Bundles       the identifier of the program's main bundle (com.apple.springboard)
  *   Executables   the file name of the program (SpringBoard)
  *   Classes       an Objective-C class the program has
- * and takes the tweak if any of them matches, unless Mode is "Any", where all must. A list with no
- * Filter at all belongs in every program, as it does on a phone.
+ * by default every specified filter type must match; Mode "Any" makes them alternatives. A list
+ * with no Filter at all belongs in every program, as it does on a phone.
  */
 #include <CoreFoundation/CoreFoundation.h>
 #include <dirent.h>
+#include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <mach-o/dyld.h>
 #include <objc/runtime.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include "tweak_filter.h"
 
 /*
  * Both places a package may put a tweak: the one ElleKit uses now, and the one Cydia Substrate used,
@@ -154,8 +157,8 @@ wanted_here(const char *path, const char *name, const char *identifier)
 	CFStringRef mode_key, filter_key;
 	CFDataRef data;
 	CFTypeRef mode;
-	bool all, hits[3], wanted;
-	int fd, used = 0;
+	bool any, hits[3], wanted;
+	int fd;
 	uint8_t buffer[65536];
 	ssize_t n;
 
@@ -192,19 +195,13 @@ wanted_here(const char *path, const char *name, const char *identifier)
 	hits[0] = bundles != NULL && identifier != NULL && array_has(bundles, identifier);
 	hits[1] = executables != NULL && name != NULL && array_has(executables, name);
 	hits[2] = classes != NULL && array_has_class(classes);
-	/* Mode "Any" means every kind that is given has to match; by default one is enough. */
+	/* Substrate's default is All; Mode "Any" makes the listed filter types alternatives. */
 	mode_key = CFSTR("Mode");
 	mode = CFDictionaryGetValue(filter, mode_key);
-	all = mode != NULL && CFGetTypeID(mode) == CFStringGetTypeID() &&
+	any = mode != NULL && CFGetTypeID(mode) == CFStringGetTypeID() &&
 	    CFStringCompare(mode, CFSTR("Any"), 0) == kCFCompareEqualTo;
-	used = (bundles != NULL) + (executables != NULL) + (classes != NULL);
-	if (used == 0) {
-		wanted = true;
-	} else if (all) {
-		wanted = (bundles == NULL || hits[0]) && (executables == NULL || hits[1]) && (classes == NULL || hits[2]);
-	} else {
-		wanted = hits[0] || hits[1] || hits[2];
-	}
+	wanted = rw_tweak_filter_matches(bundles != NULL, hits[0], executables != NULL,
+	    hits[1], classes != NULL, hits[2], any);
 	CFRelease(plist);
 	return wanted;
 }
@@ -243,6 +240,12 @@ load_the_tweaks(void)
 			if (!wanted_here(plist, name, who)) {
 				continue;
 			}
+#if defined(RW_Z3S_SETTINGS)
+			if (rw_settings_animation(name, who, entry->d_name)) {
+				say("redwood: Settings: leaving Cask3 table animations out of this process\n");
+				continue;
+			}
+#endif
 			tried++;
 			if (dlopen(dylib, RTLD_NOW | RTLD_GLOBAL) != NULL) {
 				opened++;
@@ -259,6 +262,50 @@ load_the_tweaks(void)
 	}
 }
 
+/*
+ * PreferenceLoader picks its Settings controller once, in its constructor.
+ * During early insertion the main bundle or PreferencesUI can still be absent.
+ * Coalesce dyld callbacks and do all class checks and dlopen work on the main
+ * queue, outside dyld's image callback. Leave other processes synchronous.
+ */
+static atomic_bool settings_queued;
+
+static bool
+settings_ready(void)
+{
+	char identifier[256];
+
+	return objc_getClass("PSUIPrefsListController") != Nil &&
+	    bundle_identifier(identifier, sizeof(identifier));
+}
+
+static void
+load_settings(void *fallback)
+{
+	static bool loaded;   /* main queue only */
+
+	if (loaded) {
+		return;
+	}
+	atomic_store(&settings_queued, false);
+	if (fallback == NULL && !settings_ready()) {
+		return;
+	}
+	loaded = true;
+	atomic_store(&settings_queued, true);    /* ignore all further images */
+	load_the_tweaks();
+}
+
+static void
+settings_image_added(const struct mach_header *header, intptr_t slide)
+{
+	(void)header;
+	(void)slide;
+	if (!atomic_exchange(&settings_queued, true)) {
+		dispatch_async_f(dispatch_get_main_queue(), NULL, load_settings);
+	}
+}
+
 __attribute__((constructor))
 static void
 redwood_tweaks_init(void)
@@ -269,5 +316,13 @@ redwood_tweaks_init(void)
 		return;
 	}
 	done = true;
+	const char *name = executable_name();
+	if (name != NULL && strcmp(name, "Preferences") == 0 && !settings_ready()) {
+		_dyld_register_func_for_add_image(settings_image_added);
+		/* Preserve the ordinary filter scan even on a different Settings layout. */
+		dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC),
+		    dispatch_get_main_queue(), &settings_queued, load_settings);
+		return;
+	}
 	load_the_tweaks();
 }

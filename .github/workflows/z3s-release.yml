@@ -1,0 +1,93 @@
+name: Release Jesvi iOS for S20 Ultra
+run-name: ${{ inputs.rebuild_only && 'Rebuild' || 'Release' }} v${{ inputs.version }} for SM-G988B
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Public release version (e.g. 0.10.0, without v)
+        required: true
+        type: string
+      rebuild_only:
+        description: Rebuild an existing version as an Actions download. Keep its release and tag unchanged.
+        type: boolean
+        default: false
+      runner:
+        description: GitHub Mac runner (hosted uses macOS 15)
+        type: choice
+        options: [hosted, macos-26, macos-15-intel]
+        default: hosted
+permissions:
+  contents: read
+concurrency:
+  group: z3s-build-v${{ inputs.version }}-${{ inputs.runner }}
+  cancel-in-progress: false
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check the version and default branch
+        env:
+          VERSION: ${{ inputs.version }}
+          REBUILD_ONLY: ${{ inputs.rebuild_only }}
+          GH_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF" == "refs/heads/$DEFAULT_BRANCH" ]]
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          if [[ "$REBUILD_ONLY" == true ]]; then
+            gh release view "v$VERSION" -R "$GITHUB_REPOSITORY" >/dev/null
+            exit 0
+          fi
+          if gh release view "v$VERSION" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 ||
+             gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/v$VERSION" >/dev/null 2>&1; then
+            echo "::error::That version already exists."
+            exit 1
+          fi
+  image:
+    needs: prepare
+    permissions:
+      contents: write
+    uses: ./.github/workflows/private-images.yml
+    secrets: inherit
+    with:
+      version: ${{ inputs.version }}
+      runner: ${{ inputs.runner }}
+      writes: 'true'
+      s20ultra: true
+      outputs: twrp restore
+  publish:
+    name: ${{ inputs.rebuild_only && 'Verify rebuilt ZIPs' || 'Verify and publish release' }}
+    needs: image
+    concurrency:
+      group: z3s-publish-v${{ inputs.version }}
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Check that the release is still unpublished
+        if: ${{ !inputs.rebuild_only }}
+        env:
+          VERSION: ${{ inputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "v$VERSION" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error::This release already exists. Leaving it unchanged."
+            exit 1
+          fi
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: jesvi-ios-z3s-${{ github.run_id }}-*
+          path: packages
+      - name: Verify both ZIPs and apply the requested publication setting
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+          REBUILD_ONLY: ${{ inputs.rebuild_only }}
+        run: bash tools/release/z3s-release.sh

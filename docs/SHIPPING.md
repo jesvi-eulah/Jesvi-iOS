@@ -1,3 +1,14 @@
+## 2026-12-20 — Tweak filter matching and z3s notes
+
+- Fix the rootless tweak loader's `Mode=Any` handling: Bundle, Executable and Class filters now
+  match as alternatives for `Any`; omitted mode and `All` require every listed filter type.
+- Add a host unit check for the filter rules and wire it into `ci/check.sh`.
+- Correct the z3s performance notes: `perf_profile=1` is implemented and is the balanced default
+  with 1586 MHz M5 and 572 MHz GPU caps. These S20-derived limits still need z3s measurement.
+- Record the App Store limit accurately: S20 browsing/sign-in used a separate Mac relay; app
+  installation remains blocked by device authorization/FairPlay, and the fresh z3s image has not
+  been tested with the relay.
+
 ## 2026-11-21 — 0.1.3 and hosted full-package workflow
 
 - Bump the shared release.conf version to 0.1.3. Local and Actions packaging use it.

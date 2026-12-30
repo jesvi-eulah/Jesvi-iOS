@@ -19,7 +19,7 @@
 #include <time.h>
 
 static struct {
-	int valid, bars, max, reg;
+	int valid, bars, max, reg, sim_identified;
 	char op[32], plmn[8], rat[8];
 	long ios_reg, ios_data;         /* iOS enum values given by the modem service (override the found ones) */
 	int data_up;                    /* 1: the modem's data connection carries traffic (LTE glyph); -1 not said */
@@ -44,8 +44,11 @@ cell_read(void)
 	s.max = 4;
 	s.ios_reg = s.ios_data = -1;
 	s.data_up = -1;
+	s.sim_identified = -1;
 	if (f == NULL) {
-		return 0;
+		int changed = cell_state.valid;
+		cell_state = s;
+		return changed;
 	}
 	while (fscanf(f, "%31s %63s", key, value) == 2) {
 		if (!strcmp(key, "bars")) s.bars = atoi(value);
@@ -58,9 +61,11 @@ cell_read(void)
 		else if (!strcmp(key, "ios_reg")) s.ios_reg = atol(value);
 		else if (!strcmp(key, "ios_data")) s.ios_data = atol(value);
 		else if (!strcmp(key, "data_up")) s.data_up = atoi(value);
+		else if (!strcmp(key, "sim_identified")) s.sim_identified = atoi(value);
 	}
 	fclose(f);
-	s.valid = s.updated != 0 && time(NULL) - s.updated < 120;
+	time_t now = time(NULL);
+	s.valid = s.updated > 0 && now >= s.updated && now - s.updated < 120;
 	if (s.bars < 0) s.bars = 0;
 	if (s.bars > s.max) s.bars = s.max;
 	/* a heartbeat alone (only "updated" moved) is not a change */
@@ -119,7 +124,7 @@ static BOOL
 cell_sim_present(id self, SEL sel, long slot)
 {
 	cell_provider = self;
-	return slot == 1 ? YES : cell_orig_sim_present(self, sel, slot);
+	return slot == 1 && cell_state.valid && cell_state.sim_identified != 0 ? YES : cell_orig_sim_present(self, sel, slot);
 }
 
 static void
@@ -184,7 +189,7 @@ cell_subscription(id self, SEL sel, long slot)
 	id info;
 
 	cell_provider = self;
-	if (slot != 1 || mutable_class == Nil) {
+	if (slot != 1 || mutable_class == Nil || !cell_state.valid || cell_state.sim_identified == 0) {
 		return cell_orig_subscription(self, sel, slot);
 	}
 	info = ((id (*)(id, SEL))objc_msgSend)(((id (*)(Class, SEL))objc_msgSend)(mutable_class, sel_registerName("alloc")),
@@ -219,8 +224,12 @@ cell_subscription(id self, SEL sel, long slot)
 		cell_name(name, sizeof(name), !cell_state.valid ? "" : cell_state.op[0] ? cell_state.op : cell_state.plmn);
 		cell_set(info, "setOperatorName:", cell_nsstring(name));
 	}
-	cell_set(info, "setLastKnownNetworkCountryCode:", cell_nsstring("in"));
-	return info;          /* (autoreleased by the caller's pool is not needed: +1 kept, a few objects a minute) */
+	if (!strncmp(cell_state.plmn, "226", 3)) {
+		cell_set(info, "setLastKnownNetworkCountryCode:", cell_nsstring("ro"));
+	} else if (!strncmp(cell_state.plmn, "404", 3) || !strncmp(cell_state.plmn, "405", 3)) {
+		cell_set(info, "setLastKnownNetworkCountryCode:", cell_nsstring("in"));
+	}
+	return ((id (*)(id, SEL))objc_msgSend)(info, sel_registerName("autorelease"));
 }
 
 /* the provider's observers are told, as CoreTelephony's callbacks would */

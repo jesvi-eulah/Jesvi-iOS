@@ -43,6 +43,20 @@ struct redwood_sta_scan {
 	uint16_t dwell_ms;                      /* on each channel; 0: the radio's own */
 };
 
+/* A passive background request is reusable only for the exact same
+ * channel list and dwell time. Directed or active discovery must go live. */
+static inline bool
+rw_same_passive_scan(const struct redwood_sta_scan *a, const struct redwood_sta_scan *b)
+{
+	if (!a->passive || !b->passive || a->ssid_length || b->ssid_length ||
+	    !a->frequency_count || a->frequency_count > 64 ||
+	    a->frequency_count != b->frequency_count || a->dwell_ms != b->dwell_ms) return false;
+	for (unsigned i = 0; i < a->frequency_count; i++) {
+		if (a->frequencies[i] != b->frequencies[i]) return false;
+	}
+	return true;
+}
+
 enum { REDWOOD_STA_OPEN, REDWOOD_STA_WPA2_PSK };
 
 struct redwood_sta_join {

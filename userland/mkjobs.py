@@ -241,9 +241,9 @@ DENY = ('watchdog', 'CommCenter', 'wifi', 'WiFi', 'bluetooth', 'BTServer', 'Blue
 # boot-arg lifs=); with lifs it starts, mounts LiveFiles over LIFSv2 and userfsd comes up (docs/devices/x1slte/lifs-loader.md)
 # duetexpertd is let through again (B, 2026-11-14): it fills the wallpaper gallery ("Add New Wallpaper",
 # com.apple.proactive.FaceSuggestions.xpc; without it PosterBoard aborts on a nil gallery). It starts on demand
-# and sits idle; coreduetd, which asked for it without end, stays denied. It traps in
-# ATXEnableMobileAssetDataVault (a data vault this kernel cannot make): /var/jb/usr/lib/libredwood-duet.dylib
-# (inject list, build.sh) skips that call.
+# and sits idle; coreduetd, which asked for it without end, stays denied. The development phone
+# had a separate libredwood-duet.dylib. On z3s the remote gallery is disabled
+# and the stock service repeatedly traps on IPC requests even with KeepAlive off.
 
 # ALLOW="word ..." in the environment lets jobs through that DENY would stop: for trying one out
 DENY = tuple(word for word in DENY if word not in os.environ.get('ALLOW', '').split())
@@ -313,9 +313,15 @@ def present(program):
 
 angels = f'{src_root}/System/Library/LaunchAngels'
 os.makedirs(dest, exist_ok=True)
+z3s = os.environ.get('JESVI_TARGET') == 'z3s'
+gallery = 'com.apple.duetexpertd'
 for label in labels:
+    if z3s and label == gallery:
+        continue
     with open(f'{src}/{label}.plist', 'rb') as f:
         job = plistlib.load(f)
+    if z3s and job.get('Label') == gallery:
+        continue
     job['StandardErrorPath'] = '/dev/console'
     # ... and the standard output with it, which launchd otherwise sends to /dev/null. That
     # default cost two nights of reading: the Metal driver says every one of its refusals with
@@ -348,6 +354,7 @@ for label in labels:
                                            else '   (NOT in the system image!)')
     print(f'  job {label}: {program}{missing}')
 
+
 if rest:
     count = 0
     rest_jobs = [(src, name) for name in sorted(os.listdir(src))]
@@ -359,8 +366,10 @@ if rest:
             continue
         with open(f'{directory}/{name}', 'rb') as f:
             job = plistlib.load(f)
+        if z3s and (label == gallery or job.get('Label') == gallery):
+            continue
         program = job.get('Program') or (job.get('ProgramArguments') or [''])[0]
-        if not job.get('MachServices') or not present(program):
+        if not job.get('MachServices') or not program or not present(program):
             continue
         sd_userfs = label == 'com.apple.filesystems.userfsd' and os.environ.get('SD_USERFS') == 'x1slte'
         for key in ('RunAtLoad', 'KeepAlive', 'StartInterval', 'StartCalendarInterval', 'WatchPaths',

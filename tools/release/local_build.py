@@ -8,7 +8,7 @@ import shutil
 import subprocess
 import tarfile
 from cache import digest
-from manage import ROOT, doctor
+from manage import ROOT, Y2S_FAMILY, doctor
 from extraction import verify as verify_extraction
 
 COMMON_BOARD_INPUTS = ('inputs/tools/avbtool.py', 'inputs/tools/testkey_rsa4096.pem',
@@ -22,7 +22,6 @@ def preflight(output, device='x1slte'):
     for tool in ('7z', 'cc', 'curl', 'tar', 'ldid', 'llvm-ar', 'llvm-ranlib', 'llvm-strip', 'lld-link'):
         if shutil.which(tool) is None:
             errors.append('missing tool: ' + tool)
-    from manage import Y2S_FAMILY
     board_inputs = COMMON_BOARD_INPUTS
     if device == 'x1slte':
         board_inputs += ('inputs/x1slte/Mu-x1slte.img', 'inputs/x1slte/boot-dtb.img')

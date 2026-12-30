@@ -403,7 +403,8 @@ static int call_registered = 1;
 static void calls_snapshot(int force)
 {
     static time_t last; static char prev[4096];
-    char b[4096]; size_t o = 0;
+    /* Idle is the most common snapshot. It must contain an empty string. */
+    char b[4096] = ""; size_t o = 0;
     time_t now = time(NULL);
     for (int i = 0; i < CALL_MAX; i++) {
         struct sc *c = &calls[i];
@@ -550,10 +551,6 @@ static int call_invite(int fd, const char *r)
     else printf("%s call %u: INVITE without an offer (the offer will come in the ACK)\n", ts_now(), c->id);
     printf("%s call %u: INCOMING%s, AMR PT %d, media port %u%s\n", ts_now(), c->id, c->number[0] ? "" : " (number withheld)", c->pt, c->rport,
         calls_live() > 1 ? " -- call waiting" : "");
-    {   /* root-only, for working out network behaviour */
-        /* (one file, the latest: one per call grew without end and kept every caller's number) */
-        int f = open("/var/root/ims-invite-last.txt", O_WRONLY | O_CREAT | O_TRUNC, 0600); if (f >= 0) { (void)!write(f, r, strlen(r)); close(f); }
-    }
     call_respond(c, "100 Trying", NULL, NULL);
     call_respond(c, "180 Ringing", NULL, NULL);
     calls_snapshot(1);
@@ -664,6 +661,8 @@ static void call_dial(const char *tag, const char *number)
     char tel[120]; const char *cc = mcc_country_code(cfg.imsi);
     if (num[0] == '+') snprintf(tel, sizeof(tel), "tel:%s", num);
     else if (!strncmp(num, "00", 2)) snprintf(tel, sizeof(tel), "tel:+%s", num + 2);
+    else if (digi_ro_sim(cfg.imsi) && ro_national_number(num))
+        snprintf(tel, sizeof(tel), "tel:+40%s", num+1);
     else if (cc && !strchr(num, '*') && !strchr(num, '#') && strlen(num) >= 7)
         snprintf(tel, sizeof(tel), "tel:+%s%s", cc, num[0] == '0' ? num + 1 : num);
     else snprintf(tel, sizeof(tel), "tel:%s;phone-context=%s", num, cfg.realm);

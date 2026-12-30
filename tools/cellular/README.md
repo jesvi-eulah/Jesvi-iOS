@@ -12,6 +12,18 @@ Firmware/memory checks run offline. The separate UI installer contacts the
 phone only when its caller already owns the normal phone lock; it never flashes
 or reboots. See [Cellular UI](../../docs/devices/x1slte/cellular/ui.md) for installation status.
 
+### Idle modem polling
+
+When the modem is online in `--stay` mode, the worker waits 10 ms after an
+idle pass and returns to its 1 ms cadence as soon as it sees SBD, packet, or IMS
+activity. That is about 100 empty passes per second (half the previous 5 ms idle
+poll rate). A quiet modem can take up to 10 ms to notice the first new event;
+calls/SMS and battery impact still need measurement on the S20 Ultra.
+
+Both registration and downlink watchdog restarts share a 15-minute cooldown.
+The downlink watchdog skips an automatic reset if it cannot write and sync the
+cooldown marker, avoiding a repeated restart loop on storage errors.
+
 From this worktree:
 
 ```sh

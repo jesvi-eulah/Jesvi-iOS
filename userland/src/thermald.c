@@ -34,7 +34,7 @@ level_name(int level)
 static int
 serve(void)
 {
-	int token, last = -1, level;
+	int token, last = -1, level = -1;
 
 	if (kernel_level(&level) != 0 && errno == ENOENT) {
 		return 0;
@@ -44,15 +44,17 @@ serve(void)
 		return 1;
 	}
 	for (;;) {
-		if (kernel_level(&level) == 0 && level >= 0 && level != last &&
+		int valid = kernel_level(&level) == 0 && level >= 0;
+
+		if (valid && level != last &&
 		    notify_set_state(token, (uint64_t)level) == NOTIFY_STATUS_OK &&
 		    notify_post(PRESSURE_NAME) == NOTIFY_STATUS_OK) {
 			last = level;
 			printf("thermald: pressure %s (%d)\n", level_name(level), level);
 			fflush(stdout);
 		}
-		/* The TMU is already sampled by the kernel. */
-		usleep(250000);
+		/* Keep elevated pressure updates quick; nominal-state checks can be slower. */
+		usleep(valid && level == 0 ? 500000 : 250000);
 	}
 }
 

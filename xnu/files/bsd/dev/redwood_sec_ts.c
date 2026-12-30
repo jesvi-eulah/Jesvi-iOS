@@ -60,6 +60,7 @@
 #include <stdarg.h>
 #include <sys/redwood_bbi2c.h>
 #include <sys/redwood_input.h>
+#include <sys/redwood_interactive.h>
 #include <sys/redwood_m2m.h>
 #include <sys/systm.h>
 
@@ -283,7 +284,8 @@ static uint32_t touch_trace;
 #define EINT_PEND_GPA1      0xA04U
 #define EINT_EDGE_FALLING   2U
 #define TS_IRQ_INTID        (32U + 8U)
-static uint32_t touch_irq = 1, irq_poll_us = 50000;
+extern volatile int redwood_display_is_on;
+static uint32_t touch_irq = 1, irq_poll_us = 50000, touch_quiet;
 static volatile uint8_t *alive_block;
 static volatile bool ts_irq_on;
 static volatile uint32_t ts_irqs, ts_irq_storm, ts_irq_window;
@@ -625,6 +627,7 @@ sec_ts_thread(__unused void *parameter, __unused wait_result_t result)
 	PE_parse_boot_argn("touch_poll_us", &poll_us, sizeof(poll_us));
 	PE_parse_boot_argn("touch_active_us", &active_us, sizeof(active_us));
 	PE_parse_boot_argn("touch_irq", &touch_irq, sizeof(touch_irq));
+	PE_parse_boot_argn("dvfs_quiet", &touch_quiet, sizeof(touch_quiet));
 	PE_parse_boot_argn("touch_irq_poll_us", &irq_poll_us, sizeof(irq_poll_us));
 	if (irq_poll_us < 1000 || irq_poll_us > 1000000) {
 		irq_poll_us = 50000;
@@ -756,8 +759,9 @@ sec_ts_thread(__unused void *parameter, __unused wait_result_t result)
 				sleep_us(touched ? active_us : poll_us);
 			} else {
 				/* idle: until the attention line falls (the interrupt), at most the fallback poll */
-				assert_wait_timeout((event_t)&ts_wake, THREAD_UNINT, ts_irqs != 0 ? irq_poll_us : poll_us,
-				    NSEC_PER_USEC);
+				uint32_t fallback = ts_irqs ? rw_touch_fallback_us(irq_poll_us,
+				    touch_quiet, redwood_display_is_on, ts_irq_on && !ts_irq_storm) : poll_us;
+				assert_wait_timeout((event_t)&ts_wake, THREAD_UNINT, fallback, NSEC_PER_USEC);
 				if (attn_pending()) {
 					clear_wait(current_thread(), THREAD_AWAKENED);  /* fell meanwhile: no edge to wait for */
 				} else {

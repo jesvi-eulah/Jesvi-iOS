@@ -18,7 +18,20 @@ cc -std=c99 -Wall -Wextra -Werror tools/release/tests/clock_test.c -o "$test_dir
 "$test_dir/clock"
 cc -std=c11 -Wall -Wextra -Werror -iquote xnu/files/bsd/sys tools/tests/gpu_policy.c -o "$test_dir/gpu-policy"
 "$test_dir/gpu-policy"
-for file in build.sh ci/*.sh x1slte.sh y2s.sh sysimage/fetch.sh tools/y2s/*.sh userland/build.sh userland/build-gpu-y2s.sh xnu-deps/setup.sh; do
+cc -std=c11 -Wall -Wextra -Werror -iquote xnu/files/bsd/sys tools/tests/interactive.c -o "$test_dir/interactive"
+"$test_dir/interactive"
+python3 tools/power/test_efficiency.py
+python3 tools/tests/test_z3s_standby.py
+python3 tools/tests/test_wifi_wake.py
+cc -std=c11 -Wall -Wextra -Werror -iquote xnu/files/bsd/sys tools/tests/passive_scan.c -o "$test_dir/passive-scan"
+"$test_dir/passive-scan"
+cc -std=c11 -Wall -Wextra -Werror tools/tests/tweak_filter.c -o "$test_dir/tweak-filter"
+"$test_dir/tweak-filter"
+cc -std=c11 -Wall -Wextra -Werror tools/cellular/tests/modem_poll_test.c -o "$test_dir/modem-poll"
+"$test_dir/modem-poll"
+cc -std=c11 -Wall -Wextra -Werror tools/cellular/tests/carrier_sms_test.c -o "$test_dir/carrier-sms"
+"$test_dir/carrier-sms"
+for file in build.sh tools/cellular/build-z3s.sh ci/*.sh x1slte.sh y2s.sh sysimage/fetch.sh tools/y2s/*.sh userland/build.sh userland/build-gpu-y2s.sh xnu-deps/setup.sh; do
     bash -n "$file"
 done
 python3 -m py_compile sysimage/*.py tools/y2s/*.py

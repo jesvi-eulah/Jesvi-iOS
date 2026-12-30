@@ -41,8 +41,12 @@ def allowed(name):
 def required_for(device):
     if device == 'x1s':
         return X1S_REQUIRED
-    if device in ('x1slte', 'y2s', 'z3s'):
+    if device == 'x1slte':
         return REQUIRED
+    if device in ('y2s', 'z3s'):
+        # S20+ / Ultra builds get their own UEFI and stock DTBH from y2s-firmware.yml,
+        # so they do not need another phone's boot files.
+        return REQUIRED - {'inputs/x1slte'}
     raise ValueError(f'unsupported hosted build target: {device}')
 
 
