@@ -126,7 +126,9 @@ func run() error {
 	defer d.Close()
 	if d.sibling {
 		log("NOTE: this package was measured on " + strings.Join(b.Config.Models, "/") + "; your phone is the same board with the other modem.")
-		log("Sibling identity and partition checks passed; this package remains read-only on the unmeasured model.")
+		if !writesAllowedForModel(b.Config, recoveryModel(prop)) {
+			log("Your phone has a package of its own; this one only checks it and writes nothing.")
+		}
 	}
 	log("Exact device, bootloader, partition sizes and battery checks passed.")
 	if batteryTenthsC > 450 {
@@ -156,7 +158,7 @@ func run() error {
 	}
 	if !writesAllowedForModel(b.Config, recoveryModel(prop)) {
 		if b.Config.AllowWrites && d.sibling {
-			log("PREFLIGHT ONLY: this package is measured for the sibling modem model; no partitions opened for writing.")
+			log("CHECK ONLY: please use the package made for your model. No partitions opened for writing.")
 		} else {
 			log("PREFLIGHT ONLY: no partitions opened for writing. No reboot.")
 		}

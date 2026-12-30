@@ -54,15 +54,15 @@ func regionalIdentity(c Config, model, firmware string) bool {
 }
 
 // One board, two modems (like ExtremeROM's x1s and y2s targets): the S20 LTE/5G and
-// S20+ LTE/5G are sibling pairs. A package can recognize its sibling for a read-only
-// preflight, but that does not qualify the sibling for writes.
+// S20+ LTE/5G are sibling pairs. A package recognizes its sibling; writesAllowedForModel
+// says what it may do there.
 func siblingPair(qualified, actual string) bool {
 	return (qualified == "G980" && actual == "G981") || (qualified == "G981" && actual == "G980") ||
 		(qualified == "G986" && actual == "G985") || (qualified == "G985" && actual == "G986")
 }
 
 // siblingOnly reports a phone accepted only as the sibling of a qualified model
-// (no exact or regional match of its own model prefix): the installer must remain read-only.
+// (no exact or regional match of its own model prefix).
 func siblingOnly(c Config, model string) bool {
 	actual := regionalModel.FindStringSubmatch(model)
 	if actual == nil || hasModel(c.Models, model) {
@@ -84,11 +84,24 @@ func siblingOnly(c Config, model string) bool {
 	return sibling
 }
 
-// writesAllowedForModel lets a board-family ZIP preflight an LTE/5G sibling,
-// but only the exact model the package was measured against may write. A
-// separately measured profile for the sibling is not classified as siblingOnly.
+// writesAllowedForModel: which sibling may be written to.
+//   - S20 LTE and 5G each have a package of their own, with their own memory map: installing the
+//     other one's stays a read-only check.
+//   - S20+ LTE and 5G share the y2s package, there is no other one for the G985: it installs on both.
+//   - Restore only puts the Android partition map back, on partitions of the exact measured size. It
+//     must work on every phone a package was ever installed on, so on both siblings.
 func writesAllowedForModel(c Config, model string) bool {
-	return c.AllowWrites && !siblingOnly(c, model)
+	return c.AllowWrites && (c.Action == "restore" || !siblingOnly(c, model) || sharedPackage(c))
+}
+
+// sharedPackage: the package is the only one for both phones of its sibling pair (S20+).
+func sharedPackage(c Config) bool {
+	for _, qualified := range c.Models {
+		if m := regionalModel.FindStringSubmatch(qualified); m != nil && (m[1] == "G985" || m[1] == "G986") {
+			return true
+		}
+	}
+	return false
 }
 
 // recoveryModel is the hardware model recovery reports (bootloader's em.model first).

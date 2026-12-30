@@ -51,7 +51,9 @@ The ZIP itself must not be on internal storage: microSD, USB-OTG or `adb sideloa
 ```
 
 Run the Restore ZIP for your device in TWRP. The shared Restore code uses the
-target's model checks and partition layout. It runs the checks first, then
+target's model checks and partition layout. It also works on the LTE/5G sibling of
+the model it was built for (S20 and S20 5G, S20+ and S20+ 5G), so a phone that got
+iOS from its sibling's package can always go back. It runs the checks first, then
 requires a **Volume Up** press before writing. **Volume Down**,
 **Power**, or a 45-second timeout cancels.
 

@@ -125,8 +125,18 @@ func TestSiblingModelsAccepted(t *testing.T) {
 		if siblingOnly(c, pair[0]) {
 			t.Fatalf("%s is the measured model, not a sibling", pair[0])
 		}
-		if writesAllowedForModel(c, pair[1]) {
-			t.Fatalf("sibling model %s must remain read-only", pair[1])
+		// S20 LTE/5G have a package each; the S20+ pair shares one; Restore works on every sibling.
+		if got, want := writesAllowedForModel(c, pair[1]), pair[2][:3] == "G98" && pair[2][3] >= '5'; got != want {
+			t.Fatalf("install on sibling model %s: writes=%v, want %v", pair[1], got, want)
+		}
+		r := c
+		r.Action = "restore"
+		if !writesAllowedForModel(r, pair[1]) {
+			t.Fatalf("Restore must work on sibling model %s", pair[1])
+		}
+		r.AllowWrites = false
+		if writesAllowedForModel(r, pair[1]) {
+			t.Fatalf("a check-only Restore must not write on %s", pair[1])
 		}
 		if !writesAllowedForModel(c, pair[0]) {
 			t.Fatalf("measured model %s should retain the package write setting", pair[0])
