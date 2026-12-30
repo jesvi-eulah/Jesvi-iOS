@@ -1068,7 +1068,7 @@ fi
 
 # --- the system image -----------------------------------------------------------------------------
 SYSTEM_CACHE_HIT=0
-# A previous raw system.apfs may contain a different target's wallpaper seed.
+# A previous raw system.apfs may be a different target's (its mods are applied to the system too).
 if [ "${JESVI_TARGET:-}" = z3s ] && [ -z "${HACKIOS_IMAGE_CACHE:-}" ]; then
 	SYSTEM=1
 fi
@@ -1115,9 +1115,7 @@ if [ -f $IOS/system.manifest ] && [ -f $CACHE/dyld_shared_cache_arm64 ] &&
 	# init copies it into a data volume that has no poster store yet (userland/src/init.c, default_wallpaper); a
 	# phone with wallpapers of its own is never touched. 3.5 MB (the editing source is HEIC; snapshots are left out,
 	# PosterBoard renders them again).
-	# On z3s leave a clean store to iOS 16. PosterBoard creates its own default
-	# pair from Apple's original assets and retains any later user selection.
-	if [ "${JESVI_TARGET:-}" != z3s ] && [ -d defaults/wallpaper/PRBPosterExtensionDataStore ]; then
+	if [ -d defaults/wallpaper/PRBPosterExtensionDataStore ]; then
 		mkdir -p sysroot/System/Library/Redwood/DefaultWallpaper
 		cp -R defaults/wallpaper/PRBPosterExtensionDataStore sysroot/System/Library/Redwood/DefaultWallpaper/
 		find sysroot/System/Library/Redwood/DefaultWallpaper -type d -exec chmod 0777 {} +

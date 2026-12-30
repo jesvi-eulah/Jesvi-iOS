@@ -32,10 +32,9 @@ def key(root, ios):
     for name in ('rootfs', 'cryptex', 'cryptex-app', '20F66__iPhone10,3_6', 'system.manifest'):
         inputs['ios/' + name] = ios / name
     optional = ('fw-audio', 'fw-sound', 'jb/root/var/jb', 'apps',
-                'userland/obj/RedwoodTriangle.app')
+                'userland/obj/RedwoodTriangle.app',
+                'userland/defaults/wallpaper/PRBPosterExtensionDataStore')
     target = os.environ.get('JESVI_TARGET', '')
-    if target != 'z3s':
-        optional += ('userland/defaults/wallpaper/PRBPosterExtensionDataStore',)
     for name in optional:
         p = root / name
         if p.exists():
