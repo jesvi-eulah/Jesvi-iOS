@@ -18,7 +18,7 @@ not supported yet, you only add what is unique to it.
 |---|---|---|
 | x1slte | Galaxy S20 (SM-G980F) | validated, daily driver |
 | y2s | Galaxy S20+ 5G (SM-G986B) | development, boot-tested, CI builds |
-| x1s | Galaxy S20 5G (SM-G981B) | unmaintained, measured identity/storage/RAM; no inherited board adapter |
+| x1s | Galaxy S20 5G (SM-G981B) | development, own 12 GB memory map and Mu image, S20 peripherals, CI builds |
 | y2slte | Galaxy S20+ (SM-G985F) | unmaintained, inherits y2s |
 | z3s | Galaxy S20 Ultra (SM-G988B) | development, first-boot profile, CI builds ([notes](../devices/z3s.md)) |
 | c1s | Galaxy Note20 (SM-N980F/N981B) | unmaintained |
@@ -26,10 +26,9 @@ not supported yet, you only add what is unique to it.
 | r8s | Galaxy S20 FE (SM-G780F) | unmaintained |
 
 `python3 tools/release/targets.py` prints the live list. The existing private
-TWRP workflow builds the measured S20 `x1slte` profile under the family ZIP name
-`x1s`; G981B is accepted only for read-only preflight until an exact `x1s`
-build and installer path is qualified. The G981B identity/storage profile is
-recorded, but the live TWRP LP map is not stock installer evidence. A new target
+TWRP workflow builds the S20 LTE `x1slte` profile under the ZIP name `x1s` and the
+S20 5G `x1s` profile as `x1s5g`: a G981B needs the second one, the first only checks
+it. A new target
 folder alone does not add an image adapter or a GitHub Actions build.
 
 ## No firmware hunting for the boot tree

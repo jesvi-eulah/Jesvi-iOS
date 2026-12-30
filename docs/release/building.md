@@ -146,9 +146,9 @@ components. The production UEFI alone is not an iOS image or a flashable ZIP.
 On a provisioned Mac, the image adapter is selected through the ordinary release
 entry point; it builds the x1s kernel, root/system images, production Mu payload,
 candidate and TWRP ZIP. GitHub Actions exposes the same path as a separate
-`x1s5g` dispatch and uploads the package artifact. The x1s job uses Apple Silicon
-`macos-latest`: the Intel image has no Homebrew bottles for several required
-packages and attempted lengthy source builds. The x1s ZIP is first-install only
+`x1s5g` dispatch and uploads the package artifact. The x1s job uses
+`macos-15-intel` with a checksum-pinned MacPorts: Homebrew has no Intel bottles for
+several required packages. The x1s ZIP is first-install only
 and destructive; XNU boot and the on-device installer still need qualification.
 
 The newer calls recipe can extract a missing `callservicesd` into rootfs. Prepare
