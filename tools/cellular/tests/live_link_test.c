@@ -1,8 +1,10 @@
 /* Host tests for the real userspace byte-burst adapter and cleanup. */
 #define _DEFAULT_SOURCE
 #define LIVE_SPI_TEST 1
+#include <sys/time.h>
 #include <assert.h>
 #define LIVE_MODEM_TEST 1
+int modem_test_sleep(const struct timespec *,struct timespec *);
 #define nanosleep modem_test_sleep
 #include "../live-modem.c"
 #undef nanosleep

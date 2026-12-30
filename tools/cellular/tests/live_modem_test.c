@@ -3,7 +3,9 @@
 #define LIVE_SPI_TEST 1
 #include <assert.h>
 #include <sys/time.h>
+#include <time.h>
 #define LIVE_MODEM_TEST 1
+int modem_test_sleep(const struct timespec *,struct timespec *);
 #define nanosleep modem_test_sleep
 #include "../live-modem.c"
 #undef nanosleep
