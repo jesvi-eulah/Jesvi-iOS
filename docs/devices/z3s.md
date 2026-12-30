@@ -98,13 +98,10 @@ excludes system partitions and differs from the nominal 128 GB capacity.
 
 ## Release
 
-Run **Release Jesvi iOS for S20 Ultra** from the default branch with a new numeric
-version such as `0.10.0`. It publishes a regular release after verifying the fresh
-installer and Restore ZIP against the build commit and checksums. Extract the
-outer download once. Both flashable ZIPs erase user data.
-The daily image skips the boot stress test and leaves package index refresh to Sileo.
-A source review found no evidence of a continuously running crypto miner. Establishing
-the cause of the reported heat requires readings from the running phone.
+Build it like the other phones: *Private phone images* with only **s20ultra** ticked, or
+`./build.sh release` with `TARGETS=z3s`. Both flashable ZIPs erase user data.
+
+The daily image skips the boot stress test and leaves the package index refresh to Sileo.
 
 ## Cellular and Messages
 
@@ -126,7 +123,7 @@ phone available for calls, including emergencies.
 
 ## Settings and wallpapers
 
-The rootless prefix stages PreferenceLoader 2.2.8 with a Settings-specific filter.
+PreferenceLoader comes with the rootless prefix (`tools/mk-jb.sh`).
 The loader waits for the Settings controller to load before scanning tweaks. Each tweak
 still needs a compatible preference bundle. After installing one, follow Sileo's respring
 prompt and fully close and reopen Settings.
