@@ -124,7 +124,8 @@ class TargetTests(unittest.TestCase):
         self.assertFalse(d['installer_validated'])
         protected = set(json.loads((ROOT / 'devices/exynos990/platform.json').read_text())['protected_partitions'])
         self.assertEqual(protected, {'efs', 'sec_efs', 'cpefs', 'nv_data', 'radio', 'modem',
-                                     'cp_debug', 'nad_refer', 'bootloader', 'sboot', 'sboot2', 'blcmd'})
+                                     'cp_debug', 'nad_refer', 'bootloader', 'sboot', 'sboot2', 'blcmd',
+                                     'param', 'up_param', 'dtbo', 'vbmeta', 'vbmeta_samsung'})
         self.assertTrue({'boot', 'userdata'}.isdisjoint(protected))
         from twrp_package import _partitions
         destinations = _partitions(d)

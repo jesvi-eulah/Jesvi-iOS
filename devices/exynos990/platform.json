@@ -18,7 +18,12 @@
     "bootloader",
     "sboot",
     "sboot2",
-    "blcmd"
+    "blcmd",
+    "param",
+    "up_param",
+    "dtbo",
+    "vbmeta",
+    "vbmeta_samsung"
   ],
   "notes": "Shared SoC is not evidence of compatible panel, memory, firmware or partitions."
 }
